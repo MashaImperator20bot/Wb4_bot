@@ -1,821 +1,711 @@
+```python
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+kick_ramp_bot.py — зрители на Kick через user_event tracking.user.watch.livestream.
+Telegram-бот версия (aiogram 3).
+Pydroid 3: pip install aiogram websockets
+Прокси (необязательно): proxies.txt рядом, по одному в строке.
+"""
+
 import asyncio
-import logging
+import http.cookiejar
+import json
 import os
-import re
+import random
+import ssl
+import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
-import aiosqlite
-from curl_cffi import requests as curl_requests
-from aiogram import Bot, Dispatcher, F, types
-from aiogram.filters import CommandStart, Command
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
+try:
+    import websockets
+except ImportError:
+    print("Нет websockets.\nPydroid 3: меню -> Pip -> установить 'websockets'")
+    sys.exit(1)
 
-# ============ НАСТРОЙКИ ============
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-if not BOT_TOKEN:
-    raise RuntimeError(
-        "BOT_TOKEN не задан. Добавьте переменную окружения BOT_TOKEN "
-        "в настройках хостинга."
-    )
+try:
+    from aiogram import Bot, Dispatcher
+    from aiogram.filters import Command
+    from aiogram.types import Message
+except ImportError:
+    print("Нет aiogram.\nPydroid 3: меню -> Pip -> установить 'aiogram'")
+    sys.exit(1)
 
-ADMIN_USERNAME = "UnstableBro"   # твой юзернейм без @
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))  # можно не задавать
+BOT_TOKEN     = "СЮДА_ВСТАВЬ_ТОКЕН_БОТА"
 
-CHECK_INTERVAL = 30
-FREE_CONCURRENT = 3
-PREMIUM_CONCURRENT = 20
-FREE_TOTAL_LIMIT = 15
-REFERRAL_BONUS = 8
-PREMIUM_PRICE = 100
-PREMIUM_DAYS = 30
-DB_PATH = "wb_bot.db"
-MAX_BASKET = 50
-# ====================================
+CHANNEL       = "t2xone"
+RAMP_SECONDS  = 600
+CONCURRENCY   = 4
+CONNECT_GAP   = (0.4, 1.2)
+MONITOR_SEC   = 20
+COUNT_SEC     = 15
+HANDSHAKE_SEC = 15
+PING_SEC      = 30
+CHURN         = (600, 1200)
+MAX_RETRIES   = 30
+RETRY_CAP     = 300
+FLAT_LIMIT    = 180
+LIVE_WAIT     = 600
+PROXY_MAXFAIL = 3
 
-logging.basicConfig(level=logging.INFO)
-bot = Bot(token=BOT_TOKEN)
-dp = Dispatcher(storage=MemoryStorage())
-scheduler = AsyncIOScheduler()
+TOKEN_URL = "https://websockets.kick.com/viewer/v1/token"
+VIEWER_WS = "wss://websockets.kick.com/viewer/v1/connect?token="
+SETTINGS_URL = "https://kick.com/api/internal/settings/global"
+CLIENT_TOKEN = "e1393935a959b4020a4491574f6490129f678acdaa92760471263db43487f823"
+PROXY_FILE = "proxies.txt"
+
+PROFILES = [
+    ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+     '"Not_A Brand";v="8", "Chromium";v="131", "Google Chrome";v="131"', '"Windows"', "?0"),
+    ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+     '"Chromium";v="130", "Google Chrome";v="130", "Not?A_Brand";v="24"', '"Windows"', "?0"),
+    ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+     '"Not_A Brand";v="8", "Chromium";v="131", "Google Chrome";v="131"', '"macOS"', "?0"),
+    ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+     '"Chromium";v="130", "Google Chrome";v="130", "Not?A_Brand";v="24"', '"Linux"', "?0"),
+    ("Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+     '"Not_A Brand";v="8", "Chromium";v="131", "Google Chrome";v="131"', '"Android"', "?1"),
+    ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+     None, '"iOS"', "?1"),
+]
+
+stats = {"ok": 0, "fail": 0, "active": 0, "peak": 0, "dead": 0,
+         "watched": 0, "closed": 0, "errs": 0, "proxyfail": 0}
+STATE = {"channel_id": None, "livestream_id": None, "vod_id": None,
+         "count": None, "flat_since": time.time(), "last_verdict": 0}
+TARGET = {"n": 0}
+VERBOSE = {"left": 0}
+PROXIES = []
+PROXY_FAILS = {}
+PROXY_MODE = "none"
+WATCH = {"ms": 120000, "ts": 0.0}
+sem = asyncio.Semaphore(CONCURRENCY)
+gate = asyncio.Lock()
+SSL_CTX = ssl.create_default_context()
+
+# ===== телеграм-часть =====
+bot_app = None
+dp = Dispatcher()
+LOG_CHAT = {"id": None}
+TG_QUEUE = []
+ENGINE = {"running": False, "stop": None, "task": None, "slug": None}
 
 
-# ============ ПРОВЕРКА АДМИНА ============
-def is_admin(message_or_call) -> bool:
-    """Админ — по ID (если задан) или по юзернейму."""
-    user = message_or_call.from_user
-    if ADMIN_ID != 0 and user.id == ADMIN_ID:
-        return True
-    if ADMIN_USERNAME and user.username and user.username.lower() == ADMIN_USERNAME.lower():
-        return True
-    return False
+def log(*a):
+    text = " ".join(str(x) for x in a)
+    print(text, flush=True)
+    if LOG_CHAT["id"]:
+        TG_QUEUE.append(text)
+        if len(TG_QUEUE) > 150:
+            del TG_QUEUE[:50]
 
 
-# ============ БАЗА ДАННЫХ ============
-async def init_db():
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS tracked_items (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                article INTEGER NOT NULL,
-                name TEXT,
-                current_price INTEGER,
-                target_price INTEGER,
-                mode TEXT DEFAULT 'any_drop',
-                last_checked TEXT,
-                UNIQUE(user_id, article)
-            )
-        """)
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                premium_until TEXT,
-                total_added INTEGER DEFAULT 0,
-                referral_bonus INTEGER DEFAULT 0,
-                referred_by INTEGER
-            )
-        """)
-        for col in ("total_added", "referral_bonus", "referred_by"):
+async def tg_flush():
+    while True:
+        await asyncio.sleep(2)
+        if TG_QUEUE and LOG_CHAT["id"]:
+            text = "\n".join(TG_QUEUE)[:3900]
+            TG_QUEUE.clear()
             try:
-                await db.execute(f"ALTER TABLE users ADD COLUMN {col} INTEGER")
+                await bot_app.send_message(LOG_CHAT["id"], text)
             except Exception:
                 pass
-        await db.commit()
 
 
-async def user_exists(user_id):
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT 1 FROM users WHERE user_id = ?", (user_id,)) as cur:
-            return await cur.fetchone() is not None
+def profile():
+    ua, ch, plat, mob = random.choice(PROFILES)
+    return {"ua": ua, "ch": ch, "plat": plat, "mob": mob}
 
 
-async def ensure_user(user_id):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "INSERT OR IGNORE INTO users (user_id, total_added, referral_bonus) VALUES (?, 0, 0)",
-            (user_id,)
-        )
-        await db.commit()
+def _h(prof, extra=None):
+    h = {"User-Agent": prof["ua"],
+         "Accept": "application/json, text/plain, */*",
+         "Accept-Language": "en-US,en;q=0.9",
+         "Referer": "https://kick.com/", "Origin": "https://kick.com",
+         "Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors",
+         "Sec-Fetch-Site": "same-origin",
+         "sec-ch-ua-mobile": prof["mob"],
+         "sec-ch-ua-platform": prof["plat"]}
+    if prof["ch"]:
+        h["sec-ch-ua"] = prof["ch"]
+    if extra:
+        h.update(extra)
+    return h
 
 
-async def get_user_stats(user_id):
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute(
-            "SELECT total_added, referral_bonus FROM users WHERE user_id = ?",
-            (user_id,)
-        ) as cur:
-            row = await cur.fetchone()
-            if not row:
-                return (0, 0)
-            return (row[0] or 0, row[1] or 0)
+def _has_socks():
+    try:
+        import python_socks  # noqa: F401
+        return True
+    except ImportError:
+        return False
 
 
-async def increment_total_added(user_id):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "UPDATE users SET total_added = COALESCE(total_added, 0) + 1 WHERE user_id = ?",
-            (user_id,)
-        )
-        await db.commit()
+def detect_proxy_mode():
+    global PROXY_MODE
+    if not PROXIES:
+        PROXY_MODE = "none"
+        return
+    try:
+        if int(websockets.__version__.split(".")[0]) >= 14:
+            PROXY_MODE = "native"
+            return
+    except Exception:
+        pass
+    PROXY_MODE = "socks" if _has_socks() else "none"
+    if PROXY_MODE == "none":
+        log("! прокси есть, но websockets старый и нет python-socks")
+        log("! поставь: pip install python-socks (иначе всё с одного IP)")
 
 
-async def add_referral_bonus(user_id, amount):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-            INSERT INTO users (user_id, referral_bonus)
-            VALUES (?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-              referral_bonus = COALESCE(referral_bonus, 0) + ?
-        """, (user_id, amount, amount))
-        await db.commit()
+def load_proxies():
+    if not os.path.exists(PROXY_FILE):
+        return []
+    out = []
+    try:
+        with open(PROXY_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    out.append(line if "://" in line else "http://" + line)
+    except Exception as e:
+        log("proxies.txt:", e)
+    return out
 
 
-async def set_referred_by(user_id, referrer_id):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "UPDATE users SET referred_by = ? WHERE user_id = ?",
-            (referrer_id, user_id)
-        )
-        await db.commit()
-
-
-async def add_item(user_id, article, name, current_price, target_price, mode):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-            INSERT OR REPLACE INTO tracked_items
-            (user_id, article, name, current_price, target_price, mode, last_checked)
-            VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
-        """, (user_id, article, name, current_price, target_price, mode))
-        await db.commit()
-
-
-async def get_user_items(user_id):
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute(
-            "SELECT article, name, current_price, target_price, mode FROM tracked_items WHERE user_id = ?",
-            (user_id,)
-        ) as cursor:
-            return await cursor.fetchall()
-
-
-async def remove_item(user_id, article):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("DELETE FROM tracked_items WHERE user_id = ? AND article = ?",
-                         (user_id, article))
-        await db.commit()
-
-
-async def get_all_items():
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute(
-            "SELECT id, user_id, article, name, current_price, target_price, mode FROM tracked_items"
-        ) as cursor:
-            return await cursor.fetchall()
-
-
-async def update_price(item_id, new_price):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "UPDATE tracked_items SET current_price = ?, last_checked = datetime('now') WHERE id = ?",
-            (new_price, item_id)
-        )
-        await db.commit()
-
-
-async def set_premium(user_id, days=PREMIUM_DAYS):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-            INSERT INTO users (user_id, premium_until)
-            VALUES (?, datetime('now', '+' || ? || ' days'))
-            ON CONFLICT(user_id) DO UPDATE SET
-              premium_until = datetime(
-                CASE WHEN premium_until > datetime('now') THEN premium_until ELSE datetime('now') END,
-                '+' || ? || ' days'
-              )
-        """, (user_id, days, days))
-        await db.commit()
-
-
-async def is_premium(user_id):
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute(
-            "SELECT premium_until FROM users WHERE user_id = ?", (user_id,)
-        ) as cursor:
-            row = await cursor.fetchone()
-            if not row or not row[0]:
-                return False
-            async with db.execute(
-                "SELECT datetime(?) > datetime('now')", (row[0],)
-            ) as c2:
-                res = await c2.fetchone()
-                return bool(res[0])
-
-
-async def get_total_users():
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT COUNT(*) FROM users") as cur:
-            row = await cur.fetchone()
-            return row[0] if row else 0
-
-
-async def get_active_users():
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute(
-            "SELECT COUNT(DISTINCT user_id) FROM tracked_items"
-        ) as cur:
-            row = await cur.fetchone()
-            return row[0] if row else 0
-
-
-async def get_premium_users():
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("""
-            SELECT COUNT(*) FROM users
-            WHERE premium_until IS NOT NULL
-              AND datetime(premium_until) > datetime('now')
-        """) as cur:
-            row = await cur.fetchone()
-            return row[0] if row else 0
-
-
-async def get_total_items():
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT COUNT(*) FROM tracked_items") as cur:
-            row = await cur.fetchone()
-            return row[0] if row else 0
-
-
-# ============ WILDBERRIES: ЦЕНА ЧЕРЕЗ CDN ============
-def _find_working_basket(article):
-    vol = article // 100000
-    part = article // 1000
-    for i in range(1, MAX_BASKET + 1):
-        b = f"{i:02d}"
-        url = f"https://basket-{b}.wbbasket.ru/vol{vol}/part{part}/{article}/info/ru/card.json"
-        try:
-            r = curl_requests.get(url, impersonate="chrome120", timeout=5)
-            if r.status_code == 200:
-                return b
-        except Exception:
-            continue
-    return None
-
-
-def _price_from_obj(price_obj):
-    if price_obj is None:
+def pick_proxy():
+    if not PROXIES or PROXY_MODE == "none":
         return None
-    if isinstance(price_obj, dict):
-        for k in ("RUB", "rub"):
-            if k in price_obj:
-                return price_obj[k]
-        vals = list(price_obj.values())
-        return vals[0] if vals else None
-    return price_obj
+    alive = [p for p in PROXIES if PROXY_FAILS.get(p, 0) < PROXY_MAXFAIL]
+    return random.choice(alive) if alive else None
 
 
-def get_price(article, retries=2):
-    vol = article // 100000
-    part = article // 1000
-
-    for attempt in range(retries):
-        basket = _find_working_basket(article)
-        if not basket:
-            continue
-
-        base = f"https://basket-{basket}.wbbasket.ru/vol{vol}/part{part}/{article}/info"
-        name = f"Товар {article}"
-
-        try:
-            r = curl_requests.get(f"{base}/ru/card.json", impersonate="chrome120", timeout=8)
-            if r.status_code == 200:
-                card = r.json()
-                name = card.get("imt_name") or card.get("subj_name") or name
-
-                sizes = card.get("sizes", [])
-                if sizes and sizes[0].get("price"):
-                    price_kop = (
-                        sizes[0]["price"].get("product")
-                        or sizes[0]["price"].get("basic")
-                    )
-                    if price_kop:
-                        logging.info(f"[WB] CDN {basket}: {name} — {price_kop // 100} ₽ (card)")
-                        return {"name": name, "price": price_kop // 100}
-        except Exception as e:
-            logging.debug(f"[WB] card.json CDN {basket}: {type(e).__name__}")
-
-        try:
-            rh = curl_requests.get(f"{base}/price-history.json", impersonate="chrome120", timeout=8)
-            if rh.status_code == 200:
-                hist = rh.json()
-                if isinstance(hist, list) and hist:
-                    entry = hist[-1]
-                    price_kop = _price_from_obj(entry.get("price"))
-                    if price_kop:
-                        logging.info(f"[WB] CDN {basket}: {name} — {price_kop // 100} ₽ (hist)")
-                        return {"name": name, "price": price_kop // 100}
-        except Exception as e:
-            logging.debug(f"[WB] price-history CDN {basket}: {type(e).__name__}")
-
-    logging.error(f"[WB] Не удалось получить цену для {article}")
-    return None
-
-
-# ============ СОСТОЯНИЯ ============
-class AddItem(StatesGroup):
-    waiting_link = State()
-    waiting_mode = State()
-    waiting_target = State()
-
-
-# ============ КЛАВИАТУРЫ ============
-def main_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="➕ Добавить товар", callback_data="add")],
-        [InlineKeyboardButton(text="📋 Мои товары", callback_data="list")],
-        [InlineKeyboardButton(text="⭐ Premium", callback_data="premium")],
-        [InlineKeyboardButton(text="🎁 Пригласить друга", callback_data="referral")],
-        [InlineKeyboardButton(text="❓ Инструкция", callback_data="help")],
-    ])
-
-
-def mode_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🎯 Следить до моей цены", callback_data="mode_target")],
-        [InlineKeyboardButton(text="📉 Любое снижение", callback_data="mode_any")],
-        [InlineKeyboardButton(text="🔙 Назад", callback_data="back")],
-    ])
-
-
-def back_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔙 Назад", callback_data="back")]
-    ])
-
-
-def premium_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"⭐ Купить Premium — {PREMIUM_PRICE} Stars",
-                              callback_data="buy_premium")],
-        [InlineKeyboardButton(text="🔙 Назад", callback_data="back")],
-    ])
-
-
-# ============ ХЭНДЛЕРЫ ============
-@dp.message(CommandStart())
-async def start(message: types.Message, state: FSMContext):
-    await state.clear()
-
-    user_id = message.from_user.id
-    is_new = not await user_exists(user_id)
-    await ensure_user(user_id)
-
-    args = (message.text or "").split()
-    if len(args) > 1 and args[1].startswith("ref_"):
-        try:
-            referrer_id = int(args[1][4:])
-        except ValueError:
-            referrer_id = None
-
-        if referrer_id and referrer_id != user_id and is_new:
-            await add_referral_bonus(referrer_id, REFERRAL_BONUS)
-            await set_referred_by(user_id, referrer_id)
-            try:
-                await bot.send_message(
-                    referrer_id,
-                    f"🎉 <b>По твоей ссылке пришёл друг!</b>\n\n"
-                    f"Тебе начислено <b>+{REFERRAL_BONUS}</b> добавлений товаров."
-                )
-            except Exception as e:
-                logging.error(f"Не смог уведомить реферера {referrer_id}: {e}")
-
-    text = (
-        "👋 <b>WB Цена-Следилка</b>\n\n"
-        "Слежу за ценами на Wildberries и пишу, когда они падают.\n\n"
-        "<b>Как пользоваться:</b>\n"
-        "1. Нажми «➕ Добавить товар»\n"
-        "2. Кинь ссылку с WB или артикул\n"
-        "3. Выбери режим:\n"
-        "   • 🎯 До моей цены — напишу, когда цена упадёт до указанной\n"
-        "   • 📉 Любое снижение — напишу при падении ниже текущей\n\n"
-        f"<b>Лимиты:</b>\n"
-        f"• Бесплатно: <b>{FREE_TOTAL_LIMIT} добавлений</b> за всё время\n"
-        f"• За друга: <b>+{REFERRAL_BONUS}</b> добавлений\n"
-        f"• ⭐ Premium — снимает лимит\n\n"
-        f"Проверка каждые <b>{CHECK_INTERVAL} минут</b>."
-    )
-    await message.answer(text, reply_markup=main_kb())
-
-
-@dp.callback_query(F.data == "back")
-async def back_handler(call: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    await call.message.edit_text("Главное меню:", reply_markup=main_kb())
-    await call.answer()
-
-
-@dp.callback_query(F.data == "help")
-async def help_handler(call: types.CallbackQuery):
-    await call.message.edit_text(
-        "📖 <b>Инструкция</b>\n\n"
-        "• <b>Добавить товар</b> — пришли ссылку <code>wildberries.ru/catalog/12345678/detail.aspx</code> "
-        "или просто число <code>12345678</code>.\n"
-        "• <b>До моей цены</b> — бот напишет, когда цена станет ≤ указанной.\n"
-        "• <b>Любое снижение</b> — напишет при первом падении.\n"
-        "• <b>Мои товары</b> — список, можно удалять.\n\n"
-        f"<b>Лимиты:</b> {FREE_TOTAL_LIMIT} добавлений бесплатно, +{REFERRAL_BONUS} за друга. "
-        f"Premium снимает лимит.\n\n"
-        "⚠️ Показываю <b>цену продавца</b> без скидки WB — точную смотри на сайте.",
-        reply_markup=back_kb()
-    )
-    await call.answer()
-
-
-# --- Рефералка ---
-@dp.callback_query(F.data == "referral")
-async def referral_info(call: types.CallbackQuery):
-    bot_info = await bot.get_me()
-    link = f"https://t.me/{bot_info.username}?start=ref_{call.from_user.id}"
-    text = (
-        f"🎁 <b>Пригласи друга — получи +{REFERRAL_BONUS}</b>\n\n"
-        f"За каждого друга, который зайдёт по твоей ссылке, "
-        f"ты получаешь <b>+{REFERRAL_BONUS}</b> добавлений товаров навсегда.\n\n"
-        f"Твоя ссылка:\n<code>{link}</code>\n\n"
-        f"<i>Просто скинь её другу — когда он запустит бота, "
-        f"бонус начислится автоматически.</i>"
-    )
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text="📤 Поделиться",
-            url=f"https://t.me/share/url?url={link}&text=Бот для слежки за ценами на WB"
-        )],
-        [InlineKeyboardButton(text="🔙 Назад", callback_data="back")],
-    ])
-    await call.message.edit_text(text, reply_markup=kb)
-    await call.answer()
-
-
-# --- Диагностика ---
-@dp.message(Command("test"))
-async def test_cdn(message: types.Message):
-    article = 1465864387
-    args = message.text.split()
-    if len(args) > 1 and args[1].isdigit():
-        article = int(args[1])
-
-    vol = article // 100000
-    part = article // 1000
-    basket = _find_working_basket(article)
-    if not basket:
-        await message.answer("❌ Ни один CDN не вернул 200")
+def mark_proxy(proxy, ok):
+    if not proxy:
         return
-
-    base = f"https://basket-{basket}.wbbasket.ru/vol{vol}/part{part}/{article}/info"
-    await message.answer(f"✅ CDN {basket}, артикул {article}")
-
-    for fname in ("ru/card.json", "price-history.json"):
-        try:
-            r = curl_requests.get(f"{base}/{fname}", impersonate="chrome120", timeout=10)
-            await message.answer(
-                f"<b>{fname}</b> ({r.status_code}, {len(r.text)}):\n<pre>{r.text[:3500]}</pre>"
-            )
-        except Exception as e:
-            await message.answer(f"{fname}: {type(e).__name__}: {e}")
+    if ok:
+        PROXY_FAILS[proxy] = 0
+    else:
+        PROXY_FAILS[proxy] = PROXY_FAILS.get(proxy, 0) + 1
+        stats["proxyfail"] += 1
 
 
-# --- Добавление ---
-@dp.callback_query(F.data == "add")
-async def add_start(call: types.CallbackQuery, state: FSMContext):
-    user_id = call.from_user.id
-    await ensure_user(user_id)
+def _session(proxy=None):
+    jar = http.cookiejar.CookieJar()
+    handlers = [urllib.request.HTTPCookieProcessor(jar)]
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    return urllib.request.build_opener(*handlers)
+``````python
+# ==================== ТЕЛЕГРАМ-ХВОСТ (вместо main) ====================
 
-    items = await get_user_items(user_id)
-    premium = await is_premium(user_id)
-    total_added, referral_bonus = await get_user_stats(user_id)
+async def cmd_start(m: Message):
+    LOG_CHAT["id"] = m.chat.id
+    await m.answer("Бот готов.\n"
+                   "/diag <канал> — диагностика\n"
+                   "/ramp <канал> <кол-во> — накрутка\n"
+                   "/status — статистика\n"
+                   "/stop — остановить")
 
-    concurrent_limit = PREMIUM_CONCURRENT if premium else FREE_CONCURRENT
-    total_limit = FREE_TOTAL_LIMIT + referral_bonus
 
-    if len(items) >= concurrent_limit:
-        text = f"⚠️ Одновременно можно следить за <b>{concurrent_limit}</b> товарами."
-        if not premium:
-            text += (
-                f"\n\nУдали что-нибудь из списка или оформи ⭐ Premium — "
-                f"тогда будет до {PREMIUM_CONCURRENT}."
-            )
+async def cmd_status(m: Message):
+    total = STATE["count"] if isinstance(STATE["count"], int) else 0
+    real = max(0, total - stats["active"])
+    await m.answer(f"активно {stats['active']} | watch {stats['watched']} | "
+                   f"сбоев {stats['fail']} | в счётчике {STATE['count']} | "
+                   f"реальных ~{real} | канал: {ENGINE['slug'] or '—'}")
+
+
+async def cmd_stop(m: Message):
+    if not ENGINE["running"]:
+        await m.answer("Ничего не запущено.")
+        return
+    ENGINE["stop"].set()
+    await m.answer("Останавливаю...")
+
+
+async def ramp_run(slug, n):
+    TARGET["n"] = n
+    ENGINE["slug"] = slug
+    log(f"Прокси: {len(PROXIES) if PROXIES else 'нет (один IP)'} | режим: {PROXY_MODE}")
+    log(f"Интервал watch: {watch_interval() // 1000} с")
+
+    log("Проверяю эфир...")
+    if not await wait_live(slug):
+        log("=== СТОП ===")
+        if not STATE["livestream_id"]:
+            log("  канал офлайн. Запусти стрим и повтори /ramp.")
         else:
-            text += "\nУдали что-нибудь, чтобы добавить новое."
-        kb = back_kb() if premium else premium_kb()
-        await call.message.edit_text(text, reply_markup=kb)
-        await call.answer()
+            log("  vod_id не приходит — без него watch не привяжется к эфиру.")
         return
 
-    if not premium and total_added >= total_limit:
-        text = (
-            f"🔒 <b>Лимит исчерпан</b>\n\n"
-            f"Ты использовал <b>{total_added}</b> из <b>{total_limit}</b> доступных добавлений.\n\n"
-            f"<b>Как получить больше:</b>\n"
-            f"• 🎁 Пригласи друга — <b>+{REFERRAL_BONUS}</b> добавлений навсегда\n"
-            f"• ⭐ Купи Premium — снимает лимит совсем\n"
-        )
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🎁 Пригласить друга", callback_data="referral")],
-            [InlineKeyboardButton(text=f"⭐ Premium — {PREMIUM_PRICE} Stars",
-                                  callback_data="buy_premium")],
-            [InlineKeyboardButton(text="🔙 Назад", callback_data="back")],
-        ])
-        await call.message.edit_text(text, reply_markup=kb)
-        await call.answer()
+    log(f"channel_id={STATE['channel_id']} livestream_id={STATE['livestream_id']} "
+        f"vod_id={STATE['vod_id']} зрителей={STATE['count']}")
+
+    VERBOSE["left"] = 1
+    interval = RAMP_SECONDS / n
+    log(f"Разгон: {n} за {RAMP_SECONDS // 60} мин")
+
+    stop = asyncio.Event()
+    ENGINE["stop"] = stop
+    tasks = []
+    t0 = time.time()
+    mon = asyncio.create_task(monitor(stop, t0))
+    cnt = asyncio.create_task(counter(stop))
+    sup = asyncio.create_task(supervisor(slug, stop))
+    try:
+        step = max(1, n // 10)
+        for i in range(1, n + 1):
+            tasks.append(asyncio.create_task(bot(slug, stop)))
+            if i % step == 0 or i == n:
+                log(f"[{time.time() - t0:5.0f}с] выпущено {i}/{n} | активно {stats['active']}")
+            if i < n:
+                await asyncio.sleep(interval * random.uniform(0.65, 1.35))
+        log("Все выпущены. /stop — стоп.")
+        while not stop.is_set():
+            await asyncio.sleep(45)
+            dead = sum(1 for t in tasks if t.done())
+            if dead:
+                tasks = [t for t in tasks if not t.done()]
+                for _ in range(dead):
+                    tasks.append(asyncio.create_task(bot(slug, stop)))
+                log(f"  добираю {dead}")
+    finally:
+        stop.set()
+        for t in (mon, cnt, sup):
+            t.cancel()
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, mon, cnt, sup, return_exceptions=True)
+        log("Остановлено.")
+        verdict(force=True)
+        ENGINE["running"] = False
+
+
+async def cmd_ramp(m: Message):
+    LOG_CHAT["id"] = LOG_CHAT["id"] or m.chat.id
+    if ENGINE["running"]:
+        await m.answer("Уже запущено. Сначала /stop")
         return
-
-    if not premium:
-        left = total_limit - total_added
-        header = f"Осталось бесплатных добавлений: <b>{left}</b>\n\n"
-    else:
-        header = ""
-
-    await call.message.edit_text(
-        header + "🔗 Пришли ссылку на товар с WB или артикул (цифры).",
-        reply_markup=back_kb()
-    )
-    await state.set_state(AddItem.waiting_link)
-    await call.answer()
-
-
-@dp.message(AddItem.waiting_link)
-async def add_link(message: types.Message, state: FSMContext):
-    match = re.search(r"(\d{5,})", message.text or "")
-    if not match:
-        await message.answer("❌ Не вижу артикул. Пришли ссылку WB или число (например, 12345678).")
+    args = m.get_args().split()
+    if not args:
+        await m.answer(f"Формат: /ramp <канал> <кол-во>  (канал по умолчанию {CHANNEL})")
         return
-    article = int(match.group(1))
-
-    msg = await message.answer("🔍 Ищу цену, подожди 3–10 секунд...")
-    data = get_price(article)
-
-    if not data:
-        await msg.edit_text("❌ Не смог получить цену. Проверь артикул или попробуй позже.")
+    slug = args[0].lower().lstrip("@/")
+    try:
+        n = int(args[1]) if len(args) > 1 else 10
+    except ValueError:
+        await m.answer("Кол-во — число.")
         return
-
-    await msg.delete()
-    await state.update_data(article=article, name=data["name"], current_price=data["price"])
-    await message.answer(
-        f"📦 <b>{data['name']}</b>\n"
-        f"Артикул: <code>{article}</code>\n"
-        f"Цена продавца: <b>{data['price']} ₽</b>\n"
-        f"<i>Точная цена на сайте может быть ниже — учитывается скидка WB.</i>\n\n"
-        f"Выбери режим слежки:",
-        reply_markup=mode_kb()
-    )
-    await state.set_state(AddItem.waiting_mode)
+    global PROXIES
+    PROXIES = load_proxies()
+    detect_proxy_mode()
+    ENGINE["running"] = True
+    await m.answer(f"Запускаю: {slug}, {n} ботов.")
+    asyncio.create_task(ramp_run(slug, n))
 
 
-@dp.callback_query(F.data.startswith("mode_"), AddItem.waiting_mode)
-async def add_mode(call: types.CallbackQuery, state: FSMContext):
-    mode = "target" if call.data == "mode_target" else "any_drop"
-    await state.update_data(mode=mode)
-    if mode == "target":
-        await call.message.edit_text(
-            "🎯 Введи целевую цену в рублях (число).\n"
-            "Напишу, когда цена упадёт до неё.",
-            reply_markup=back_kb()
-        )
-        await state.set_state(AddItem.waiting_target)
-    else:
-        d = await state.get_data()
-        await add_item(call.from_user.id, d["article"], d["name"],
-                       d["current_price"], None, "any_drop")
-        await increment_total_added(call.from_user.id)
-        await call.message.edit_text(
-            f"✅ Добавлено!\n\n📦 {d['name']}\nРежим: <b>любое снижение</b>\nСлежу 👀",
-            reply_markup=main_kb()
-        )
-        await state.clear()
-    await call.answer()
-
-
-@dp.message(AddItem.waiting_target)
-async def add_target(message: types.Message, state: FSMContext):
-    if not (message.text or "").strip().isdigit():
-        await message.answer("❌ Введи число без пробелов и знаков.")
+async def cmd_diag(m: Message):
+    LOG_CHAT["id"] = LOG_CHAT["id"] or m.chat.id
+    if ENGINE["running"]:
+        await m.answer("Идёт накрутка. Сначала /stop")
         return
-    target = int(message.text.strip())
-    d = await state.get_data()
-    if target >= d["current_price"]:
-        await message.answer(f"⚠️ Текущая цена уже {d['current_price']} ₽. Целевая должна быть ниже.")
-        return
-    await add_item(message.from_user.id, d["article"], d["name"],
-                   d["current_price"], target, "target")
-    await increment_total_added(message.from_user.id)
-    await message.answer(
-        f"✅ Добавлено!\n\n📦 {d['name']}\n🎯 Целевая: <b>{target} ₽</b>\nНапишу, когда упадёт.",
-        reply_markup=main_kb()
-    )
-    await state.clear()
+    args = m.get_args().split()
+    slug = args[0].lower().lstrip("@/") if args else CHANNEL
+    await m.answer(f"Диагностика {slug}...")
+    asyncio.create_task(diag(slug))
 
 
-# --- Список ---
-@dp.callback_query(F.data == "list")
-async def list_items(call: types.CallbackQuery):
-    items = await get_user_items(call.from_user.id)
-    if not items:
-        await call.message.edit_text("📭 Список пуст.", reply_markup=back_kb())
-        await call.answer()
-        return
-    text = "📋 <b>Твои товары:</b>\n\n"
-    kb = []
-    for article, name, current, target, mode in items:
-        mode_str = f"до {target} ₽" if mode == "target" else "любое снижение"
-        text += f"• <b>{name}</b>\n  Артикул: <code>{article}</code>\n  Цена продавца: {current} ₽ | {mode_str}\n\n"
-        kb.append([InlineKeyboardButton(text=f"🗑 Удалить {article}", callback_data=f"del_{article}")])
-    kb.append([InlineKeyboardButton(text="🔙 Назад", callback_data="back")])
-    await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
-    await call.answer()
-
-
-@dp.callback_query(F.data.startswith("del_"))
-async def delete_item(call: types.CallbackQuery):
-    article = int(call.data.split("_")[1])
-    await remove_item(call.from_user.id, article)
-    await call.answer("Удалено")
-    await list_items(call)
-
-
-# --- Premium ---
-@dp.callback_query(F.data == "premium")
-async def premium_info(call: types.CallbackQuery):
-    user_id = call.from_user.id
-    premium = await is_premium(user_id)
-    total_added, referral_bonus = await get_user_stats(user_id)
-    total_limit = FREE_TOTAL_LIMIT + referral_bonus
-
-    if premium:
-        status = f"⭐ <b>Premium активен</b>\n\nДо {PREMIUM_CONCURRENT} товаров одновременно, лимит добавлений снят."
-    else:
-        status = (
-            f"⭐ <b>Premium</b>\n\n"
-            f"• Снимает лимит добавлений\n"
-            f"• До {PREMIUM_CONCURRENT} товаров одновременно\n"
-            f"• Цена: {PREMIUM_PRICE} Stars / 30 дней\n\n"
-            f"<b>Твой статус:</b> использовано {total_added} из {total_limit} добавлений\n\n"
-            f"Оплата через Telegram Stars — без карт."
-        )
-    await call.message.edit_text(status, reply_markup=premium_kb())
-    await call.answer()
-
-
-@dp.callback_query(F.data == "buy_premium")
-async def buy_premium(call: types.CallbackQuery):
-    await bot.send_invoice(
-        chat_id=call.from_user.id,
-        title="Premium на 30 дней",
-        description="Снимает лимит добавлений, до 20 товаров одновременно",
-        payload=f"premium_{call.from_user.id}",
-        provider_token="",
-        currency="XTR",
-        prices=[types.LabeledPrice(label="Premium 30 дней", amount=PREMIUM_PRICE)],
-    )
-    await call.answer()
-
-
-@dp.pre_checkout_query()
-async def pre_checkout(q: types.PreCheckoutQuery):
-    await q.answer(ok=True)
-
-
-@dp.message(F.successful_payment)
-async def on_payment(message: types.Message):
-    await set_premium(message.from_user.id, days=PREMIUM_DAYS)
-    await message.answer(
-        f"✅ <b>Premium активирован на {PREMIUM_DAYS} дней!</b>\n\n"
-        f"Теперь лимит добавлений снят, и можно следить за {PREMIUM_CONCURRENT} товарами одновременно.",
-        reply_markup=main_kb()
-    )
-
-
-# ============ АДМИН-КОМАНДЫ (по юзернейму) ============
-@dp.message(Command("grant"))
-async def grant(message: types.Message):
-    if not is_admin(message):
-        return
-    await ensure_user(message.from_user.id)
-    await set_premium(message.from_user.id, days=PREMIUM_DAYS)
-    await message.answer(f"✅ Premium выдан на {PREMIUM_DAYS} дней (тест).")
-
-
-@dp.message(Command("reset"))
-async def reset_user(message: types.Message):
-    if not is_admin(message):
-        return
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "UPDATE users SET total_added = 0, referral_bonus = 0 WHERE user_id = ?",
-            (message.from_user.id,)
-        )
-        await db.commit()
-    await message.answer("✅ Счётчики сброшены.")
-
-
-@dp.message(Command("fake"))
-async def fake_price(message: types.Message):
-    if not is_admin(message):
-        return
-    items = await get_user_items(message.from_user.id)
-    if not items:
-        await message.answer("❌ У тебя нет товаров в слежке. Сначала добавь.")
-        return
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "UPDATE tracked_items SET current_price = 99999 WHERE user_id = ?",
-            (message.from_user.id,)
-        )
-        await db.commit()
-    await message.answer(
-        f"✅ Цены в твоих товарах ({len(items)} шт.) завышены до 99999 ₽.\n"
-        f"Теперь запусти /check — бот увидит реальную цену и пришлёт уведомление."
-    )
-
-
-@dp.message(Command("check"))
-async def force_check(message: types.Message):
-    if not is_admin(message):
-        return
-    await message.answer("🔍 Запускаю проверку цен...")
-    await check_prices()
-    await message.answer("✅ Проверка завершена. Смотри уведомления.")
-
-
-@dp.message(Command("stats"))
-async def stats(message: types.Message):
-    if not is_admin(message):
-        return
-
-    total = await get_total_users()
-    active = await get_active_users()
-    premium = await get_premium_users()
-    items = await get_total_items()
-
-    text = (
-        "📊 <b>Статистика бота</b>\n\n"
-        f"👥 Всего пользователей: <b>{total}</b>\n"
-        f"✅ Активных (есть товары): <b>{active}</b>\n"
-        f"⭐ Premium: <b>{premium}</b>\n"
-        f"📦 Товаров в слежке: <b>{items}</b>\n"
-    )
-    await message.answer(text)
-
-
-# ============ ФОНОВАЯ ПРОВЕРКА ============
-async def check_prices():
-    logging.info("Проверка цен...")
-    items = await get_all_items()
-    for item_id, user_id, article, name, old_price, target, mode in items:
-        data = get_price(article)
-        await asyncio.sleep(2)
-        if not data:
-            continue
-        new_price = data["price"]
-        if new_price == old_price:
-            continue
-
-        notify = False
-        if mode == "target" and target and new_price <= target:
-            notify = True
-        elif mode == "any_drop" and new_price < old_price:
-            notify = True
-
-        if notify:
-            diff = old_price - new_price
-            percent = round(diff / old_price * 100, 1) if old_price else 0
-
-            try:
-                await bot.send_message(
-                    user_id,
-                    f"🔔 <b>Цена упала!</b>\n\n"
-                    f"📦 {name}\n"
-                    f"Артикул: <code>{article}</code>\n\n"
-                    f"Было: <s>{old_price} ₽</s>\n"
-                    f"Стало: <b>{new_price} ₽</b>\n"
-                    f"📉 Скидка: <b>−{diff} ₽</b> ({percent}%)\n\n"
-                    f"<i>Цена продавца. Точную смотри на WB.</i>\n"
-                    f"https://wildberries.ru/catalog/{article}/detail.aspx"
-                )
-            except Exception as e:
-                logging.error(f"Не смог отправить {user_id}: {e}")
-
-        await update_price(item_id, new_price)
-
-
-# ============ ЗАПУСК ============
 async def main():
-    await init_db()
-    scheduler.add_job(check_prices, "interval", minutes=CHECK_INTERVAL)
-    scheduler.start()
-    logging.info("Бот запущен")
-    await dp.start_polling(bot)
+    global bot_app
+    bot_app = Bot(BOT_TOKEN)
+    dp.message.register(cmd_start, Command("start"))
+    dp.message.register(cmd_diag, Command("diag"))
+    dp.message.register(cmd_ramp, Command("ramp"))
+    dp.message.register(cmd_status, Command("status"))
+    dp.message.register(cmd_stop, Command("stop"))
+    asyncio.create_task(tg_flush())
+    log("Бот запущен, жду команд.")
+    await dp.start_polling(bot_app)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\nПрервано.")
+``````python
+# ==================== СЕРЕДИНА (твой оригинал, без изменений) ====================
+
+def _json(op, url, prof, extra=None):
+    req = urllib.request.Request(url, headers=_h(prof, extra))
+    try:
+        with op.open(req, timeout=25) as r:
+            return r.status, json.loads(r.read().decode("utf-8", "ignore"))
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "ignore")[:300]
+
+
+def fetch_channel(slug, proxy=None):
+    op = _session(proxy)
+    code, d = _json(op, f"https://kick.com/api/v2/channels/{slug}/info", profile())
+    if code != 200:
+        code, d = _json(op, f"https://kick.com/api/v2/channels/{slug}", profile())
+        if code != 200:
+            raise RuntimeError(f"канал: HTTP {code} {str(d)[:120]}")
+    live = d.get("livestream") or {}
+    cid, lid, vid = d.get("id"), live.get("id"), live.get("vod_id")
+    is_live = bool(live.get("is_live", bool(live))) if lid else False
+    return cid, (lid if is_live else None), vid, live.get("viewer_count", 0)
+
+
+def get_token(prof, proxy=None):
+    op = _session(proxy)
+    try:
+        with op.open(urllib.request.Request("https://kick.com/", headers=_h(prof)), timeout=25) as r:
+            r.read(1024)
+        time.sleep(random.uniform(0.4, 1.2))
+    except Exception:
+        pass
+    code, d = _json(op, TOKEN_URL, prof, {"X-CLIENT-TOKEN": CLIENT_TOKEN})
+    if code != 200:
+        raise RuntimeError(f"токен: HTTP {code} {str(d)[:150]}")
+    tok = (d.get("data") or {}).get("token") if isinstance(d, dict) else None
+    if not tok:
+        raise RuntimeError(f"токен пустой: {str(d)[:150]}")
+    return tok
+
+
+def get_count(lid, proxy=None):
+    if not lid:
+        return None
+    try:
+        code, d = _json(_session(proxy), f"https://kick.com/current-viewers?ids[]={lid}", profile())
+        if code == 200 and isinstance(d, list) and d:
+            v = d[0].get("viewers")
+            return v if isinstance(v, int) else None
+    except Exception:
+        pass
+    return None
+
+
+def watch_interval():
+    if time.time() - WATCH["ts"] < 600:
+        return WATCH["ms"]
+    WATCH["ts"] = time.time()
+    try:
+        code, d = _json(_session(), SETTINGS_URL, profile())
+        sec = (((d.get("events") or {}).get("tracking.user.watch.livestream") or {})
+               .get("interval")) if isinstance(d, dict) else None
+        if isinstance(sec, (int, float)) and sec > 0:
+            WATCH["ms"] = int(min(300, max(30, sec)) * 1000)
+    except Exception:
+        pass
+    return WATCH["ms"]
+
+
+async def _socks(proxy):
+    from python_socks.async_.asyncio import Proxy
+    return await Proxy.from_url(proxy).connect(dest_host="websockets.kick.com", dest_port=443)
+
+
+async def _open(url, kw, proxy):
+    global PROXY_MODE
+    if proxy and PROXY_MODE == "native":
+        try:
+            return await websockets.connect(url, proxy=proxy, **kw)
+        except TypeError:
+            PROXY_MODE = "socks" if _has_socks() else "none"
+            log(f"! websockets не знает proxy=, режим -> {PROXY_MODE}")
+            return await _open(url, kw, proxy)
+    if proxy and PROXY_MODE == "socks":
+        try:
+            sock = await _socks(proxy)
+        except Exception:
+            PROXY_MODE = "none"
+            log("! SOCKS не поднялся, иду напрямую")
+            return await websockets.connect(url, **kw)
+        return await websockets.connect(url, sock=sock, ssl=SSL_CTX,
+                                        server_hostname="websockets.kick.com", **kw)
+    return await websockets.connect(url, **kw)
+
+
+async def _connect(url, prof, proxy=None):
+    base = dict(ping_interval=None, ping_timeout=None, open_timeout=30,
+                close_timeout=5, max_queue=32)
+    variants = [
+        {"additional_headers": {"User-Agent": prof["ua"], "Origin": "https://kick.com"}},
+        {"extra_headers": [("User-Agent", prof["ua"]), ("Origin", "https://kick.com")]},
+        {},
+    ]
+    for hv in variants:
+        kw = dict(base)
+        kw.update(hv)
+        try:
+            return await _open(url, kw, proxy)
+        except TypeError:
+            continue
+    raise RuntimeError("connect failed")
+
+
+def num(v):
+    try:
+        return int(v)
+    except Exception:
+        return v
+
+
+def handshake():
+    return json.dumps({"type": "channel_handshake",
+                       "data": {"message": {"channelId": num(STATE["channel_id"])}}})
+
+
+def watch_event():
+    msg = {"name": "tracking.user.watch.livestream",
+           "channel_id": num(STATE["channel_id"]),
+           "livestream_id": num(STATE["livestream_id"])}
+    if STATE["vod_id"]:
+        msg["vod_id"] = STATE["vod_id"]
+    return json.dumps({"type": "user_event", "data": {"message": msg}})
+
+
+def explain():
+    if not STATE["livestream_id"]:
+        return "канал офлайн — счётчик живёт только на эфире"
+    if not STATE["vod_id"]:
+        return "нет vod_id — watch-событие уходит без привязки к эфиру"
+    if stats["ok"] == 0:
+        return "ни одного соединения — смотри ошибки выше"
+    if stats["watched"] == 0 and stats["active"] >= 3:
+        return "watch-события не отправляются — сокеты падают сразу после открытия"
+    if stats["active"] >= 5 and time.time() - STATE["flat_since"] > FLAT_LIMIT:
+        if not PROXIES:
+            return "watch-события идут, но цифра стоит — режут по одному IP, добавь proxies.txt"
+        return "watch-события идут, цифра стоит — прокси, похоже, в чёрных списках"
+    if PROXIES and PROXY_MODE == "none":
+        return "прокси заданы, но не подключились — стоят без дела"
+    return None
+
+
+def verdict(force=False):
+    now = time.time()
+    if not force and now - STATE["last_verdict"] < 90:
+        return
+    reason = explain()
+    if not reason:
+        return
+    STATE["last_verdict"] = now
+    log("")
+    log("=== ПОЧЕМУ НЕ РАСТЁТ ===")
+    log("  " + reason)
+    log(f"  факты: активно {stats['active']}, watch {stats['watched']}, "
+        f"закрыто сервером {stats['closed']}, сбоев {stats['fail']}, в счётчике {STATE['count']}")
+    log("")
+
+
+async def wait_live(slug):
+    end = time.time() + LIVE_WAIT
+    while time.time() < end:
+        try:
+            cid, lid, vid, cnt = await asyncio.to_thread(fetch_channel, slug)
+        except Exception as e:
+            log("  ошибка опроса:", str(e)[:100])
+            await asyncio.sleep(15)
+            continue
+        STATE.update(channel_id=cid, livestream_id=lid, vod_id=vid)
+        if cnt is not None:
+            STATE["count"] = cnt
+        if lid and vid:
+            return True
+        log(f"  жду эфир: livestream_id={lid} vod_id={vid}")
+        await asyncio.sleep(20)
+    return False
+
+
+async def diag(slug):
+    log("=== ДИАГНОСТИКА ===")
+    try:
+        cid, lid, vid, cnt = await asyncio.to_thread(fetch_channel, slug)
+    except Exception as e:
+        log("Канал:", e)
+        return
+    STATE.update(channel_id=cid, livestream_id=lid, vod_id=vid)
+    log(f"channel_id={cid} livestream_id={lid} vod_id={vid} зрителей={cnt}")
+    if not lid:
+        log("!! эфира нет")
+    if not vid:
+        log("!! vod_id нет")
+
+    prof = profile()
+    try:
+        tok = await asyncio.to_thread(get_token, prof)
+        log("ТОКЕН OK")
+    except Exception as e:
+        log("ТОКЕН ФЕЙЛ:", e)
+        return
+    try:
+        ws = await _connect(VIEWER_WS + urllib.parse.quote(tok), prof)
+    except Exception as e:
+        log("WS ФЕЙЛ:", type(e).__name__, str(e)[:180])
+        return
+    log("WS ОТКРЫТ")
+
+    log(f"-> handshake: {handshake()[:120]}")
+    await ws.send(handshake())
+    await asyncio.sleep(0.6)
+    log(f"-> watch: {watch_event()[:200]}")
+    await ws.send(watch_event())
+
+    log("Слушаю 40 секунд, шлю пинг и watch каждые 10 с...")
+    for _ in range(4):
+        await asyncio.sleep(10)
+        try:
+            await ws.send(json.dumps({"type": "ping"}))
+            await ws.send(watch_event())
+        except Exception as e:
+            log("сокет умер:", e)
+            break
+        while True:
+            try:
+                fr = await asyncio.wait_for(ws.recv(), 0.8)
+            except asyncio.TimeoutError:
+                break
+            log(f"  << {str(fr)[:150]}")
+
+    after = await asyncio.to_thread(get_count, lid)
+    log(f"Счётчик: было {cnt}, стало {after}")
+    log("ИТОГ:", "прирост есть" if (after is not None and cnt is not None and after > cnt) else "прироста нет")
+    await ws.close()
+
+
+async def _beater(ws, stop):
+    while not stop.is_set():
+        await asyncio.sleep(HANDSHAKE_SEC + random.uniform(-1, 1))
+        await ws.send(handshake())
+
+
+async def _pinger(ws, stop):
+    while not stop.is_set():
+        await asyncio.sleep(PING_SEC + random.uniform(-2, 2))
+        await ws.send(json.dumps({"type": "ping"}))
+
+
+async def _watcher(ws, stop):
+    while not stop.is_set():
+        await asyncio.sleep(watch_interval() / 1000 * random.uniform(0.95, 1.05))
+        await ws.send(watch_event())
+        stats["watched"] += 1
+
+
+async def bot(slug, stop):
+    prof = profile()
+    fails = 0
+    while not stop.is_set():
+        ws = None
+        connected = False
+        beat = ping = watch = None
+        proxy = pick_proxy()
+        try:
+            if not STATE["channel_id"]:
+                await asyncio.sleep(5)
+                continue
+            tok = await asyncio.to_thread(get_token, prof, proxy)
+            async with gate:
+                async with sem:
+                    ws = await _connect(VIEWER_WS + urllib.parse.quote(tok), prof, proxy)
+                await asyncio.sleep(random.uniform(*CONNECT_GAP))
+            mark_proxy(proxy, True)
+
+            await ws.send(handshake())
+            await asyncio.sleep(random.uniform(0.3, 0.8))
+            await ws.send(watch_event())
+            stats["watched"] += 1
+
+            connected = True
+            fails = 0
+            stats["ok"] += 1
+            stats["active"] += 1
+            stats["peak"] = max(stats["peak"], stats["active"])
+            if TARGET["n"] <= 40:
+                log(f"  + зритель ({stats['active']}/{TARGET['n']}) watch отправлен")
+
+            beat = asyncio.create_task(_beater(ws, stop))
+            ping = asyncio.create_task(_pinger(ws, stop))
+            watch = asyncio.create_task(_watcher(ws, stop))
+            until = time.time() + random.uniform(*CHURN)
+            while not stop.is_set() and time.time() < until:
+                try:
+                    fr = await asyncio.wait_for(ws.recv(), 20)
+                except asyncio.TimeoutError:
+                    continue
+                if VERBOSE["left"] > 0:
+                    log(f"    << {str(fr)[:120]}")
+                if '"ping"' in str(fr).lower():
+                    await ws.send(json.dumps({"type": "pong"}))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            mark_proxy(proxy, False)
+            stats["fail"] += 1
+            if stats["errs"] < 8:
+                stats["errs"] += 1
+                log(f"  ! {type(e).__name__}: {str(e)[:120]}")
+            fails += 1
+            if fails >= MAX_RETRIES:
+                stats["dead"] += 1
+                await asyncio.sleep(600 * random.uniform(0.8, 1.3))
+                fails = 0
+            else:
+                await asyncio.sleep(min(RETRY_CAP, (2 ** min(fails, 8)) * random.uniform(1.5, 3.0)))
+        finally:
+            for t in (beat, ping, watch):
+                if t:
+                    t.cancel()
+            if connected:
+                stats["active"] = max(0, stats["active"] - 1)
+            if ws is not None:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+
+
+async def monitor(stop, t0):
+    while not stop.is_set():
+        await asyncio.sleep(MONITOR_SEC)
+        total = STATE["count"] if isinstance(STATE["count"], int) else 0
+        real = max(0, total - stats["active"])
+        log(f"[{time.time() - t0:5.0f}с] активно {stats['active']} | watch {stats['watched']}"
+            f" | сбоев {stats['fail']} | в счётчике {STATE['count']} | реальных ~{real}")
+        verdict()
+
+
+async def counter(stop):
+    while not stop.is_set():
+        await asyncio.sleep(COUNT_SEC)
+        c = await asyncio.to_thread(get_count, STATE["livestream_id"])
+        if c is None:
+            continue
+        if STATE["count"] is not None and c > STATE["count"]:
+            STATE["flat_since"] = time.time()
+            real = max(0, c - stats["active"])
+            log(f"    счётчик вырос: {STATE['count']} -> {c} (реальных ~{real})")
+        STATE["count"] = c
+
+
+async def supervisor(slug, stop):
+    while not stop.is_set():
+        try:
+            await asyncio.sleep(240)
+            cid, lid, vid, _ = await asyncio.to_thread(fetch_channel, slug)
+            STATE["channel_id"] = cid
+            if lid:
+                STATE["livestream_id"] = lid
+            if vid:
+                STATE["vod_id"] = vid
+        except Exception:
+            pass
+```
