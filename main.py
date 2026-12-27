@@ -1,11 +1,9 @@
-```python
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-kick_ramp_bot.py — зрители на Kick через user_event tracking.user.watch.livestream.
-Telegram-бот версия (aiogram 3).
-Pydroid 3: pip install aiogram websockets
-Прокси (необязательно): proxies.txt рядом, по одному в строке.
+kick_tg.py — Телеграм-бот для накрутки зрителей Kick.
+Запуск: BOT_TOKEN=... python kick_tg.py
+Опционально: OWNER_ID=123456 (иначе пользуется кто угодно).
 """
 
 import asyncio
@@ -22,40 +20,32 @@ import urllib.request
 
 try:
     import websockets
-except ImportError:
-    print("Нет websockets.\nPydroid 3: меню -> Pip -> установить 'websockets'")
-    sys.exit(1)
-
-try:
-    from aiogram import Bot, Dispatcher
+    from aiogram import Bot, Dispatcher, F
     from aiogram.filters import Command
-    from aiogram.types import Message
+    from aiogram.types import (CallbackQuery, InlineKeyboardButton,
+                               InlineKeyboardMarkup, Message)
 except ImportError:
-    print("Нет aiogram.\nPydroid 3: меню -> Pip -> установить 'aiogram'")
+    print("pip install aiogram websockets")
     sys.exit(1)
 
-BOT_TOKEN     = "СЮДА_ВСТАВЬ_ТОКЕН_БОТА"
-
-CHANNEL       = "t2xone"
-RAMP_SECONDS  = 600
-CONCURRENCY   = 4
-CONNECT_GAP   = (0.4, 1.2)
-MONITOR_SEC   = 20
-COUNT_SEC     = 15
-HANDSHAKE_SEC = 15
-PING_SEC      = 30
-CHURN         = (600, 1200)
-MAX_RETRIES   = 30
-RETRY_CAP     = 300
-FLAT_LIMIT    = 180
-LIVE_WAIT     = 600
-PROXY_MAXFAIL = 3
+TOKEN = os.getenv("BOT_TOKEN", "")
+OWNER = os.getenv("OWNER_ID", "")
+CFG_FILE = "cfg.json"
+PROXY_FILE = "proxies.txt"
 
 TOKEN_URL = "https://websockets.kick.com/viewer/v1/token"
 VIEWER_WS = "wss://websockets.kick.com/viewer/v1/connect?token="
 SETTINGS_URL = "https://kick.com/api/internal/settings/global"
 CLIENT_TOKEN = "e1393935a959b4020a4491574f6490129f678acdaa92760471263db43487f823"
-PROXY_FILE = "proxies.txt"
+
+HANDSHAKE_SEC = 15
+PING_SEC = 30
+CHURN = (900, 1500)
+CONCURRENCY = 4
+CONNECT_GAP = (0.4, 1.2)
+ACK_WAIT = 7
+PROXY_MAXFAIL = 3
+SSL_CTX = ssl.create_default_context()
 
 PROFILES = [
     ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -72,47 +62,9 @@ PROFILES = [
      None, '"iOS"', "?1"),
 ]
 
-stats = {"ok": 0, "fail": 0, "active": 0, "peak": 0, "dead": 0,
-         "watched": 0, "closed": 0, "errs": 0, "proxyfail": 0}
-STATE = {"channel_id": None, "livestream_id": None, "vod_id": None,
-         "count": None, "flat_since": time.time(), "last_verdict": 0}
-TARGET = {"n": 0}
-VERBOSE = {"left": 0}
-PROXIES = []
-PROXY_FAILS = {}
-PROXY_MODE = "none"
-WATCH = {"ms": 120000, "ts": 0.0}
-sem = asyncio.Semaphore(CONCURRENCY)
-gate = asyncio.Lock()
-SSL_CTX = ssl.create_default_context()
-
-# ===== телеграм-часть =====
-bot_app = None
-dp = Dispatcher()
-LOG_CHAT = {"id": None}
-TG_QUEUE = []
-ENGINE = {"running": False, "stop": None, "task": None, "slug": None}
-
 
 def log(*a):
-    text = " ".join(str(x) for x in a)
-    print(text, flush=True)
-    if LOG_CHAT["id"]:
-        TG_QUEUE.append(text)
-        if len(TG_QUEUE) > 150:
-            del TG_QUEUE[:50]
-
-
-async def tg_flush():
-    while True:
-        await asyncio.sleep(2)
-        if TG_QUEUE and LOG_CHAT["id"]:
-            text = "\n".join(TG_QUEUE)[:3900]
-            TG_QUEUE.clear()
-            try:
-                await bot_app.send_message(LOG_CHAT["id"], text)
-            except Exception:
-                pass
+    print(*a, flush=True)
 
 
 def profile():
@@ -144,8 +96,20 @@ def _has_socks():
         return False
 
 
-def detect_proxy_mode():
-    global PROXY_MODE
+PROXY_MODE = "none"
+PROXIES = []
+PROXY_FAILS = {}
+
+
+def load_proxies():
+    global PROXIES, PROXY_MODE
+    PROXIES = []
+    if os.path.exists(PROXY_FILE):
+        with open(PROXY_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    PROXIES.append(line if "://" in line else "http://" + line)
     if not PROXIES:
         PROXY_MODE = "none"
         return
@@ -156,24 +120,6 @@ def detect_proxy_mode():
     except Exception:
         pass
     PROXY_MODE = "socks" if _has_socks() else "none"
-    if PROXY_MODE == "none":
-        log("! прокси есть, но websockets старый и нет python-socks")
-        log("! поставь: pip install python-socks (иначе всё с одного IP)")
-
-
-def load_proxies():
-    if not os.path.exists(PROXY_FILE):
-        return []
-    out = []
-    try:
-        with open(PROXY_FILE, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    out.append(line if "://" in line else "http://" + line)
-    except Exception as e:
-        log("proxies.txt:", e)
-    return out
 
 
 def pick_proxy():
@@ -183,14 +129,10 @@ def pick_proxy():
     return random.choice(alive) if alive else None
 
 
-def mark_proxy(proxy, ok):
-    if not proxy:
+def mark_proxy(p, ok):
+    if not p:
         return
-    if ok:
-        PROXY_FAILS[proxy] = 0
-    else:
-        PROXY_FAILS[proxy] = PROXY_FAILS.get(proxy, 0) + 1
-        stats["proxyfail"] += 1
+    PROXY_FAILS[p] = 0 if ok else PROXY_FAILS.get(p, 0) + 1
 
 
 def _session(proxy=None):
@@ -199,146 +141,7 @@ def _session(proxy=None):
     if proxy:
         handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
     return urllib.request.build_opener(*handlers)
-``````python
-# ==================== ТЕЛЕГРАМ-ХВОСТ (вместо main) ====================
 
-async def cmd_start(m: Message):
-    LOG_CHAT["id"] = m.chat.id
-    await m.answer("Бот готов.\n"
-                   "/diag <канал> — диагностика\n"
-                   "/ramp <канал> <кол-во> — накрутка\n"
-                   "/status — статистика\n"
-                   "/stop — остановить")
-
-
-async def cmd_status(m: Message):
-    total = STATE["count"] if isinstance(STATE["count"], int) else 0
-    real = max(0, total - stats["active"])
-    await m.answer(f"активно {stats['active']} | watch {stats['watched']} | "
-                   f"сбоев {stats['fail']} | в счётчике {STATE['count']} | "
-                   f"реальных ~{real} | канал: {ENGINE['slug'] or '—'}")
-
-
-async def cmd_stop(m: Message):
-    if not ENGINE["running"]:
-        await m.answer("Ничего не запущено.")
-        return
-    ENGINE["stop"].set()
-    await m.answer("Останавливаю...")
-
-
-async def ramp_run(slug, n):
-    TARGET["n"] = n
-    ENGINE["slug"] = slug
-    log(f"Прокси: {len(PROXIES) if PROXIES else 'нет (один IP)'} | режим: {PROXY_MODE}")
-    log(f"Интервал watch: {watch_interval() // 1000} с")
-
-    log("Проверяю эфир...")
-    if not await wait_live(slug):
-        log("=== СТОП ===")
-        if not STATE["livestream_id"]:
-            log("  канал офлайн. Запусти стрим и повтори /ramp.")
-        else:
-            log("  vod_id не приходит — без него watch не привяжется к эфиру.")
-        return
-
-    log(f"channel_id={STATE['channel_id']} livestream_id={STATE['livestream_id']} "
-        f"vod_id={STATE['vod_id']} зрителей={STATE['count']}")
-
-    VERBOSE["left"] = 1
-    interval = RAMP_SECONDS / n
-    log(f"Разгон: {n} за {RAMP_SECONDS // 60} мин")
-
-    stop = asyncio.Event()
-    ENGINE["stop"] = stop
-    tasks = []
-    t0 = time.time()
-    mon = asyncio.create_task(monitor(stop, t0))
-    cnt = asyncio.create_task(counter(stop))
-    sup = asyncio.create_task(supervisor(slug, stop))
-    try:
-        step = max(1, n // 10)
-        for i in range(1, n + 1):
-            tasks.append(asyncio.create_task(bot(slug, stop)))
-            if i % step == 0 or i == n:
-                log(f"[{time.time() - t0:5.0f}с] выпущено {i}/{n} | активно {stats['active']}")
-            if i < n:
-                await asyncio.sleep(interval * random.uniform(0.65, 1.35))
-        log("Все выпущены. /stop — стоп.")
-        while not stop.is_set():
-            await asyncio.sleep(45)
-            dead = sum(1 for t in tasks if t.done())
-            if dead:
-                tasks = [t for t in tasks if not t.done()]
-                for _ in range(dead):
-                    tasks.append(asyncio.create_task(bot(slug, stop)))
-                log(f"  добираю {dead}")
-    finally:
-        stop.set()
-        for t in (mon, cnt, sup):
-            t.cancel()
-        for t in tasks:
-            t.cancel()
-        await asyncio.gather(*tasks, mon, cnt, sup, return_exceptions=True)
-        log("Остановлено.")
-        verdict(force=True)
-        ENGINE["running"] = False
-
-
-async def cmd_ramp(m: Message):
-    LOG_CHAT["id"] = LOG_CHAT["id"] or m.chat.id
-    if ENGINE["running"]:
-        await m.answer("Уже запущено. Сначала /stop")
-        return
-    args = m.get_args().split()
-    if not args:
-        await m.answer(f"Формат: /ramp <канал> <кол-во>  (канал по умолчанию {CHANNEL})")
-        return
-    slug = args[0].lower().lstrip("@/")
-    try:
-        n = int(args[1]) if len(args) > 1 else 10
-    except ValueError:
-        await m.answer("Кол-во — число.")
-        return
-    global PROXIES
-    PROXIES = load_proxies()
-    detect_proxy_mode()
-    ENGINE["running"] = True
-    await m.answer(f"Запускаю: {slug}, {n} ботов.")
-    asyncio.create_task(ramp_run(slug, n))
-
-
-async def cmd_diag(m: Message):
-    LOG_CHAT["id"] = LOG_CHAT["id"] or m.chat.id
-    if ENGINE["running"]:
-        await m.answer("Идёт накрутка. Сначала /stop")
-        return
-    args = m.get_args().split()
-    slug = args[0].lower().lstrip("@/") if args else CHANNEL
-    await m.answer(f"Диагностика {slug}...")
-    asyncio.create_task(diag(slug))
-
-
-async def main():
-    global bot_app
-    bot_app = Bot(BOT_TOKEN)
-    dp.message.register(cmd_start, Command("start"))
-    dp.message.register(cmd_diag, Command("diag"))
-    dp.message.register(cmd_ramp, Command("ramp"))
-    dp.message.register(cmd_status, Command("status"))
-    dp.message.register(cmd_stop, Command("stop"))
-    asyncio.create_task(tg_flush())
-    log("Бот запущен, жду команд.")
-    await dp.start_polling(bot_app)
-
-
-if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        print("\nПрервано.")
-``````python
-# ==================== СЕРЕДИНА (твой оригинал, без изменений) ====================
 
 def _json(op, url, prof, extra=None):
     req = urllib.request.Request(url, headers=_h(prof, extra))
@@ -355,9 +158,11 @@ def fetch_channel(slug, proxy=None):
     if code != 200:
         code, d = _json(op, f"https://kick.com/api/v2/channels/{slug}", profile())
         if code != 200:
-            raise RuntimeError(f"канал: HTTP {code} {str(d)[:120]}")
+            raise RuntimeError(f"HTTP {code}")
     live = d.get("livestream") or {}
-    cid, lid, vid = d.get("id"), live.get("id"), live.get("vod_id")
+    cid = d.get("id")
+    lid = live.get("id")
+    vid = live.get("vod_id")
     is_live = bool(live.get("is_live", bool(live))) if lid else False
     return cid, (lid if is_live else None), vid, live.get("viewer_count", 0)
 
@@ -367,15 +172,15 @@ def get_token(prof, proxy=None):
     try:
         with op.open(urllib.request.Request("https://kick.com/", headers=_h(prof)), timeout=25) as r:
             r.read(1024)
-        time.sleep(random.uniform(0.4, 1.2))
+        time.sleep(random.uniform(0.3, 1.0))
     except Exception:
         pass
     code, d = _json(op, TOKEN_URL, prof, {"X-CLIENT-TOKEN": CLIENT_TOKEN})
     if code != 200:
-        raise RuntimeError(f"токен: HTTP {code} {str(d)[:150]}")
+        raise RuntimeError(f"токен HTTP {code}")
     tok = (d.get("data") or {}).get("token") if isinstance(d, dict) else None
     if not tok:
-        raise RuntimeError(f"токен пустой: {str(d)[:150]}")
+        raise RuntimeError("пустой токен")
     return tok
 
 
@@ -392,19 +197,11 @@ def get_count(lid, proxy=None):
     return None
 
 
-def watch_interval():
-    if time.time() - WATCH["ts"] < 600:
-        return WATCH["ms"]
-    WATCH["ts"] = time.time()
+def num(v):
     try:
-        code, d = _json(_session(), SETTINGS_URL, profile())
-        sec = (((d.get("events") or {}).get("tracking.user.watch.livestream") or {})
-               .get("interval")) if isinstance(d, dict) else None
-        if isinstance(sec, (int, float)) and sec > 0:
-            WATCH["ms"] = int(min(300, max(30, sec)) * 1000)
+        return int(v)
     except Exception:
-        pass
-    return WATCH["ms"]
+        return v
 
 
 async def _socks(proxy):
@@ -419,14 +216,11 @@ async def _open(url, kw, proxy):
             return await websockets.connect(url, proxy=proxy, **kw)
         except TypeError:
             PROXY_MODE = "socks" if _has_socks() else "none"
-            log(f"! websockets не знает proxy=, режим -> {PROXY_MODE}")
             return await _open(url, kw, proxy)
     if proxy and PROXY_MODE == "socks":
         try:
             sock = await _socks(proxy)
         except Exception:
-            PROXY_MODE = "none"
-            log("! SOCKS не поднялся, иду напрямую")
             return await websockets.connect(url, **kw)
         return await websockets.connect(url, sock=sock, ssl=SSL_CTX,
                                         server_hostname="websockets.kick.com", **kw)
@@ -436,12 +230,9 @@ async def _open(url, kw, proxy):
 async def _connect(url, prof, proxy=None):
     base = dict(ping_interval=None, ping_timeout=None, open_timeout=30,
                 close_timeout=5, max_queue=32)
-    variants = [
-        {"additional_headers": {"User-Agent": prof["ua"], "Origin": "https://kick.com"}},
-        {"extra_headers": [("User-Agent", prof["ua"]), ("Origin", "https://kick.com")]},
-        {},
-    ]
-    for hv in variants:
+    for hv in ({"additional_headers": {"User-Agent": prof["ua"], "Origin": "https://kick.com"}},
+               {"extra_headers": [("User-Agent", prof["ua"]), ("Origin", "https://kick.com")]},
+               {}):
         kw = dict(base)
         kw.update(hv)
         try:
@@ -451,261 +242,478 @@ async def _connect(url, prof, proxy=None):
     raise RuntimeError("connect failed")
 
 
-def num(v):
-    try:
-        return int(v)
-    except Exception:
-        return v
+class Ramp:
+    def __init__(self):
+        self.cfg = {"channel": "t2xone", "count": 25, "ramp": 600, "duration": 3600}
+        self.load()
+        self.running = False
+        self.stop_ev = None
+        self.tasks = []
+        self.stats = {}
+        self.state = {}
+        self.status_msg = None
+        self.started_at = 0
+        self.last_error = ""
+        self.log_lines = []
 
+    def load(self):
+        if os.path.exists(CFG_FILE):
+            try:
+                with open(CFG_FILE, "r", encoding="utf-8") as f:
+                    self.cfg.update(json.load(f))
+            except Exception:
+                pass
 
-def handshake():
-    return json.dumps({"type": "channel_handshake",
-                       "data": {"message": {"channelId": num(STATE["channel_id"])}}})
+    def save(self):
+        try:
+            with open(CFG_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.cfg, f)
+        except Exception:
+            pass
 
+    def reset(self):
+        self.stats = {"ok": 0, "fail": 0, "active": 0, "peak": 0,
+                      "watched": 0, "errs": 0, "dead": 0}
+        self.state = {"channel_id": None, "livestream_id": None, "vod_id": None,
+                      "count": None, "flat_since": time.time()}
+        self.log_lines = []
 
-def watch_event():
-    msg = {"name": "tracking.user.watch.livestream",
-           "channel_id": num(STATE["channel_id"]),
-           "livestream_id": num(STATE["livestream_id"])}
-    if STATE["vod_id"]:
-        msg["vod_id"] = STATE["vod_id"]
-    return json.dumps({"type": "user_event", "data": {"message": msg}})
+    def note(self, s):
+        self.log_lines.append(f"{time.strftime('%H:%M:%S')} {s}")
+        del self.log_lines[:-8]
 
+    def handshake(self):
+        return json.dumps({"type": "channel_handshake",
+                           "data": {"message": {"channelId": num(self.state["channel_id"])}}})
 
-def explain():
-    if not STATE["livestream_id"]:
-        return "канал офлайн — счётчик живёт только на эфире"
-    if not STATE["vod_id"]:
-        return "нет vod_id — watch-событие уходит без привязки к эфиру"
-    if stats["ok"] == 0:
-        return "ни одного соединения — смотри ошибки выше"
-    if stats["watched"] == 0 and stats["active"] >= 3:
-        return "watch-события не отправляются — сокеты падают сразу после открытия"
-    if stats["active"] >= 5 and time.time() - STATE["flat_since"] > FLAT_LIMIT:
-        if not PROXIES:
-            return "watch-события идут, но цифра стоит — режут по одному IP, добавь proxies.txt"
-        return "watch-события идут, цифра стоит — прокси, похоже, в чёрных списках"
-    if PROXIES and PROXY_MODE == "none":
-        return "прокси заданы, но не подключились — стоят без дела"
-    return None
+    def watch_event(self):
+        m = {"name": "tracking.user.watch.livestream",
+             "channel_id": num(self.state["channel_id"]),
+             "livestream_id": num(self.state["livestream_id"])}
+        if self.state["vod_id"]:
+            m["vod_id"] = self.state["vod_id"]
+        return json.dumps({"type": "user_event", "data": {"message": m}})
 
+    def explain(self):
+        if not self.state["livestream_id"]:
+            return "канал офлайн"
+        if not self.state["vod_id"]:
+            return "нет vod_id — watch уходит без привязки"
+        if self.stats["ok"] == 0:
+            return "соединения не встают — смотри ошибку ниже"
+        if self.stats["active"] >= 5 and time.time() - self.state["flat_since"] > 180:
+            if not PROXIES:
+                return "всё идёт, но цифра стоит — режут по IP, нужны прокси"
+            return "всё идёт, цифра стоит — прокси, похоже, в чёрных списках"
+        return ""
 
-def verdict(force=False):
-    now = time.time()
-    if not force and now - STATE["last_verdict"] < 90:
-        return
-    reason = explain()
-    if not reason:
-        return
-    STATE["last_verdict"] = now
-    log("")
-    log("=== ПОЧЕМУ НЕ РАСТЁТ ===")
-    log("  " + reason)
-    log(f"  факты: активно {stats['active']}, watch {stats['watched']}, "
-        f"закрыто сервером {stats['closed']}, сбоев {stats['fail']}, в счётчике {STATE['count']}")
-    log("")
+    async def _beater(self, ws, stop):
+        while not stop.is_set():
+            await asyncio.sleep(HANDSHAKE_SEC + random.uniform(-1, 1))
+            await ws.send(self.handshake())
 
+    async def _pinger(self, ws, stop):
+        while not stop.is_set():
+            await asyncio.sleep(PING_SEC + random.uniform(-2, 2))
+            await ws.send(json.dumps({"type": "ping"}))
 
-async def wait_live(slug):
-    end = time.time() + LIVE_WAIT
-    while time.time() < end:
+    async def _watcher(self, ws, stop):
+        while not stop.is_set():
+            await asyncio.sleep(120 * random.uniform(0.95, 1.05))
+            await ws.send(self.watch_event())
+            self.stats["watched"] += 1
+
+    async def _bot(self, slug, stop):
+        prof = profile()
+        fails = 0
+        while not stop.is_set():
+            ws = None
+            conn = False
+            bg = []
+            proxy = pick_proxy()
+            try:
+                if not self.state["channel_id"]:
+                    await asyncio.sleep(3)
+                    continue
+                tok = await asyncio.to_thread(get_token, prof, proxy)
+                async with _sem:
+                    ws = await _connect(VIEWER_WS + urllib.parse.quote(tok), prof, proxy)
+                mark_proxy(proxy, True)
+                await asyncio.sleep(random.uniform(*CONNECT_GAP))
+
+                await ws.send(self.handshake())
+                await asyncio.sleep(random.uniform(0.3, 0.8))
+                await ws.send(self.watch_event())
+                self.stats["watched"] += 1
+
+                conn = True
+                fails = 0
+                self.stats["ok"] += 1
+                self.stats["active"] += 1
+                self.stats["peak"] = max(self.stats["peak"], self.stats["active"])
+
+                for fn in (self._beater, self._pinger, self._watcher):
+                    bg.append(asyncio.create_task(fn(ws, stop)))
+                until = time.time() + random.uniform(*CHURN)
+                while not stop.is_set() and time.time() < until:
+                    try:
+                        fr = await asyncio.wait_for(ws.recv(), 20)
+                    except asyncio.TimeoutError:
+                        continue
+                    if '"ping"' in str(fr).lower():
+                        await ws.send(json.dumps({"type": "pong"}))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                mark_proxy(proxy, False)
+                self.stats["fail"] += 1
+                fails += 1
+                if self.stats["errs"] < 5:
+                    self.stats["errs"] += 1
+                    self.last_error = f"{type(e).__name__}: {str(e)[:110]}"
+                await asyncio.sleep(min(300, (2 ** min(fails, 7)) * random.uniform(1.5, 3)))
+            finally:
+                for t in bg:
+                    t.cancel()
+                if conn:
+                    self.stats["active"] = max(0, self.stats["active"] - 1)
+                if ws:
+                    try:
+                        await ws.close()
+                    except Exception:
+                        pass
+
+    async def _counter(self, stop):
+        while not stop.is_set():
+            await asyncio.sleep(15)
+            c = await asyncio.to_thread(get_count, self.state["livestream_id"])
+            if c is None:
+                continue
+            if self.state["count"] is not None and c > self.state["count"]:
+                self.state["flat_since"] = time.time()
+            self.state["count"] = c
+
+    async def start(self):
+        if self.running:
+            return "Уже запущено."
+        slug = self.cfg["channel"]
         try:
             cid, lid, vid, cnt = await asyncio.to_thread(fetch_channel, slug)
         except Exception as e:
-            log("  ошибка опроса:", str(e)[:100])
-            await asyncio.sleep(15)
-            continue
-        STATE.update(channel_id=cid, livestream_id=lid, vod_id=vid)
-        if cnt is not None:
-            STATE["count"] = cnt
-        if lid and vid:
-            return True
-        log(f"  жду эфир: livestream_id={lid} vod_id={vid}")
-        await asyncio.sleep(20)
-    return False
+            return f"Не открыл канал: {e}"
+        if not lid:
+            return "Канал офлайн. Начни эфир и запусти снова."
+        if not vid:
+            return "Эфир есть, но vod_id не пришёл — учёт не пойдёт. Попробуй позже."
+
+        self.reset()
+        self.state.update(channel_id=cid, livestream_id=lid, vod_id=vid, count=cnt)
+        self.running = True
+        self.started_at = time.time()
+        self.stop_ev = asyncio.Event()
+        stop = self.stop_ev
+
+        n = int(self.cfg["count"])
+        ramp = int(self.cfg["ramp"])
+        interval = ramp / max(1, n)
+        global _sem
+        _sem = asyncio.Semaphore(CONCURRENCY)
+
+        async def runner():
+            for _ in range(n):
+                if stop.is_set():
+                    return
+                self.tasks.append(asyncio.create_task(self._bot(slug, stop)))
+                await asyncio.sleep(interval * random.uniform(0.65, 1.35))
+
+        self.tasks.append(asyncio.create_task(runner()))
+        self.tasks.append(asyncio.create_task(self._counter(stop)))
+        self.tasks.append(asyncio.create_task(self._watchdog(slug, stop)))
+        return ""
+
+    async def _watchdog(self, slug, stop):
+        end = time.time() + int(self.cfg["duration"])
+        while not stop.is_set():
+            await asyncio.sleep(60)
+            try:
+                _, lid, vid, _ = await asyncio.to_thread(fetch_channel, slug)
+                if vid:
+                    self.state["vod_id"] = vid
+                if not lid:
+                    self.note("эфир пропал")
+            except Exception:
+                pass
+            if time.time() > end:
+                self.note("время вышло, останавливаюсь")
+                await self.stop()
+                return
+
+    async def stop(self):
+        if not self.running:
+            return "Не запущено."
+        self.running = False
+        if self.stop_ev:
+            self.stop_ev.set()
+        for t in self.tasks:
+            t.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+        self.tasks = []
+        return ""
+
+    def report(self):
+        total = self.state.get("count")
+        active = self.stats["active"]
+        if total is None:
+            total_s = "?"
+            real = "?"
+        else:
+            total_s = str(total)
+            real = str(max(0, total - active))
+        lines = [
+            f"<b>{self.cfg['channel']}</b>",
+            f"смотрят: <b>{total_s}</b>",
+            f"из них людей ≈ <b>{real}</b>",
+            f"ботов держится: <b>{active}</b>",
+            f"watch отправлено: {self.stats['watched']} | сбоев {self.stats['fail']}",
+        ]
+        if self.running:
+            lines.append(f"работаю: {int(time.time() - self.started_at)} с")
+        why = self.explain()
+        if why:
+            lines.append(f"\n⚠️ {why}")
+        if self.last_error and self.stats["active"] == 0:
+            lines.append(f"\n<code>{self.last_error}</code>")
+        if self.log_lines:
+            lines.append("\n" + "\n".join(self.log_lines[-3:]))
+        return "\n".join(lines)
 
 
-async def diag(slug):
-    log("=== ДИАГНОСТИКА ===")
+_sem = asyncio.Semaphore(CONCURRENCY)
+ramp = Ramp()
+dp = Dispatcher()
+
+
+def kb_main():
+    r = "⏹ Стоп" if ramp.running else "▶️ Запустить"
+    d = "stop" if ramp.running else "start"
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=r, callback_data=d),
+         InlineKeyboardButton(text="📊 Статус", callback_data="status")],
+        [InlineKeyboardButton(text="⚙️ Канал", callback_data="set_channel"),
+         InlineKeyboardButton(text="👥 Ботов", callback_data="set_count")],
+        [InlineKeyboardButton(text="⏱ Разгон", callback_data="set_ramp"),
+         InlineKeyboardButton(text="⌛ Длительность", callback_data="set_duration")],
+        [InlineKeyboardButton(text="🔍 Диагностика", callback_data="diag"),
+         InlineKeyboardButton(text="📡 Прокси", callback_data="proxies")],
+    ])
+
+
+def kb_back():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="◀️ Назад", callback_data="menu")]])
+
+
+def guard(m: Message) -> bool:
+    return not OWNER or str(m.chat.id) == str(OWNER)
+
+
+@dp.message(Command("start"))
+async def cmd_start(m: Message):
+    if not guard(m):
+        await m.answer(f"Доступ закрыт. Твой id: <code>{m.chat.id}</code>")
+        return
+    load_proxies()
+    await m.answer(
+        f"<b>Накрутка Kick</b>\n\nканал: <code>{ramp.cfg['channel']}</code>\n"
+        f"ботов: {ramp.cfg['count']} | разгон: {ramp.cfg['ramp'] // 60} мин | "
+        f"длительность: {ramp.cfg['duration'] // 60} мин\n"
+        f"прокси: {len(PROXIES) if PROXIES else 'нет'}",
+        reply_markup=kb_main())
+
+
+@dp.callback_query(F.data == "menu")
+async def cb_menu(c: CallbackQuery):
+    await c.message.edit_text(
+        f"канал: <code>{ramp.cfg['channel']}</code> | ботов: {ramp.cfg['count']}",
+        reply_markup=kb_main())
+    await c.answer()
+
+
+@dp.callback_query(F.data == "start")
+async def cb_start(c: CallbackQuery):
+    await c.answer("Запускаю...")
+    err = await ramp.start()
+    text = err if err else "Поехали."
+    ramp.status_msg = await c.message.edit_text(
+        f"{text}\n\n{ramp.report()}", reply_markup=kb_main())
+
+
+@dp.callback_query(F.data == "stop")
+async def cb_stop(c: CallbackQuery):
+    await c.answer("Останавливаю...")
+    await ramp.stop()
+    await c.message.edit_text(
+        "Остановлено.\n\n" + ramp.report(), reply_markup=kb_main())
+
+
+@dp.callback_query(F.data == "status")
+async def cb_status(c: CallbackQuery):
+    await c.message.edit_text(ramp.report(), reply_markup=kb_main())
+    await c.answer()
+
+
+@dp.callback_query(F.data == "proxies")
+async def cb_proxies(c: CallbackQuery):
+    txt = (f"Прокси: <b>{len(PROXIES)}</b>\n"
+           f"живых: {sum(1 for p in PROXIES if PROXY_FAILS.get(p, 0) < PROXY_MAXFAIL)}\n\n"
+           "Кинь файл .txt с прокси по одному в строке — подхвачу сразу.\n"
+           "Формат: <code>http://user:pass@host:port</code> или <code>host:port</code>")
+    await c.message.edit_text(txt, reply_markup=kb_back())
+    await c.answer()
+
+
+@dp.message(F.document)
+async def on_file(m: Message):
+    if not guard(m):
+        return
+    name = (m.document.file_name or "").lower()
+    if not name.endswith((".txt", ".list")):
+        await m.answer("Нужен .txt")
+        return
+    f = await m.bot.download(m.document)
+    data = f.read().decode("utf-8", "ignore")
+    with open(PROXY_FILE, "w", encoding="utf-8") as out:
+        out.write(data)
+    load_proxies()
+    await m.answer(f"Принял {len(PROXIES)} прокси. Режим: {PROXY_MODE}",
+                   reply_markup=kb_main())
+
+
+@dp.callback_query(F.data == "diag")
+async def cb_diag(c: CallbackQuery):
+    await c.answer("Проверяю...")
+    slug = ramp.cfg["channel"]
     try:
         cid, lid, vid, cnt = await asyncio.to_thread(fetch_channel, slug)
     except Exception as e:
-        log("Канал:", e)
+        await c.message.edit_text(f"Канал не открылся: {e}", reply_markup=kb_back())
         return
-    STATE.update(channel_id=cid, livestream_id=lid, vod_id=vid)
-    log(f"channel_id={cid} livestream_id={lid} vod_id={vid} зрителей={cnt}")
+    out = [f"channel_id={cid}", f"livestream_id={lid}", f"vod_id={vid}", f"зрителей={cnt}"]
     if not lid:
-        log("!! эфира нет")
-    if not vid:
-        log("!! vod_id нет")
-
+        out.append("❌ офлайн")
     prof = profile()
     try:
         tok = await asyncio.to_thread(get_token, prof)
-        log("ТОКЕН OK")
+        out.append("токен: ок")
     except Exception as e:
-        log("ТОКЕН ФЕЙЛ:", e)
+        out.append(f"токен: ❌ {e}")
+        await c.message.edit_text("\n".join(out), reply_markup=kb_back())
         return
     try:
         ws = await _connect(VIEWER_WS + urllib.parse.quote(tok), prof)
     except Exception as e:
-        log("WS ФЕЙЛ:", type(e).__name__, str(e)[:180])
+        out.append(f"сокет: ❌ {type(e).__name__} {str(e)[:80]}")
+        await c.message.edit_text("\n".join(out), reply_markup=kb_back())
         return
-    log("WS ОТКРЫТ")
-
-    log(f"-> handshake: {handshake()[:120]}")
-    await ws.send(handshake())
+    ramp.state.update(channel_id=cid, livestream_id=lid, vod_id=vid)
+    await ws.send(ramp.handshake())
     await asyncio.sleep(0.6)
-    log(f"-> watch: {watch_event()[:200]}")
-    await ws.send(watch_event())
-
-    log("Слушаю 40 секунд, шлю пинг и watch каждые 10 с...")
-    for _ in range(4):
-        await asyncio.sleep(10)
-        try:
-            await ws.send(json.dumps({"type": "ping"}))
-            await ws.send(watch_event())
-        except Exception as e:
-            log("сокет умер:", e)
-            break
-        while True:
-            try:
-                fr = await asyncio.wait_for(ws.recv(), 0.8)
-            except asyncio.TimeoutError:
-                break
-            log(f"  << {str(fr)[:150]}")
-
+    await ws.send(ramp.watch_event())
+    out.append("сокет: открыт, watch отправлен")
+    await asyncio.sleep(20)
     after = await asyncio.to_thread(get_count, lid)
-    log(f"Счётчик: было {cnt}, стало {after}")
-    log("ИТОГ:", "прирост есть" if (after is not None and cnt is not None and after > cnt) else "прироста нет")
+    out.append(f"счётчик: {cnt} -> {after}")
+    out.append("✅ прирост есть" if (after and cnt is not None and after > cnt) else "❌ прироста нет")
     await ws.close()
+    await c.message.edit_text("\n".join(out), reply_markup=kb_back())
 
 
-async def _beater(ws, stop):
-    while not stop.is_set():
-        await asyncio.sleep(HANDSHAKE_SEC + random.uniform(-1, 1))
-        await ws.send(handshake())
+async def ask(c: CallbackQuery, key: str, hint: str, kb=None):
+    ramp.cfg["_await"] = key
+    await c.message.edit_text(hint, reply_markup=kb or kb_back())
+    await c.answer()
 
 
-async def _pinger(ws, stop):
-    while not stop.is_set():
-        await asyncio.sleep(PING_SEC + random.uniform(-2, 2))
-        await ws.send(json.dumps({"type": "ping"}))
+@dp.callback_query(F.data == "set_channel")
+async def cb_channel(c: CallbackQuery):
+    await ask(c, "channel", "Пришли slug канала, например <code>xqc</code>")
 
 
-async def _watcher(ws, stop):
-    while not stop.is_set():
-        await asyncio.sleep(watch_interval() / 1000 * random.uniform(0.95, 1.05))
-        await ws.send(watch_event())
-        stats["watched"] += 1
+@dp.callback_query(F.data == "set_count")
+async def cb_count(c: CallbackQuery):
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=str(v), callback_data=f"cnt_{v}") for v in (10, 25, 50)],
+        [InlineKeyboardButton(text="100", callback_data="cnt_100"),
+         InlineKeyboardButton(text="◀️ Назад", callback_data="menu")]])
+    await ask(c, "count", "Сколько ботов? С одного IP выше 60 смысла мало.", kb)
 
 
-async def bot(slug, stop):
-    prof = profile()
-    fails = 0
-    while not stop.is_set():
-        ws = None
-        connected = False
-        beat = ping = watch = None
-        proxy = pick_proxy()
-        try:
-            if not STATE["channel_id"]:
-                await asyncio.sleep(5)
-                continue
-            tok = await asyncio.to_thread(get_token, prof, proxy)
-            async with gate:
-                async with sem:
-                    ws = await _connect(VIEWER_WS + urllib.parse.quote(tok), prof, proxy)
-                await asyncio.sleep(random.uniform(*CONNECT_GAP))
-            mark_proxy(proxy, True)
-
-            await ws.send(handshake())
-            await asyncio.sleep(random.uniform(0.3, 0.8))
-            await ws.send(watch_event())
-            stats["watched"] += 1
-
-            connected = True
-            fails = 0
-            stats["ok"] += 1
-            stats["active"] += 1
-            stats["peak"] = max(stats["peak"], stats["active"])
-            if TARGET["n"] <= 40:
-                log(f"  + зритель ({stats['active']}/{TARGET['n']}) watch отправлен")
-
-            beat = asyncio.create_task(_beater(ws, stop))
-            ping = asyncio.create_task(_pinger(ws, stop))
-            watch = asyncio.create_task(_watcher(ws, stop))
-            until = time.time() + random.uniform(*CHURN)
-            while not stop.is_set() and time.time() < until:
-                try:
-                    fr = await asyncio.wait_for(ws.recv(), 20)
-                except asyncio.TimeoutError:
-                    continue
-                if VERBOSE["left"] > 0:
-                    log(f"    << {str(fr)[:120]}")
-                if '"ping"' in str(fr).lower():
-                    await ws.send(json.dumps({"type": "pong"}))
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            mark_proxy(proxy, False)
-            stats["fail"] += 1
-            if stats["errs"] < 8:
-                stats["errs"] += 1
-                log(f"  ! {type(e).__name__}: {str(e)[:120]}")
-            fails += 1
-            if fails >= MAX_RETRIES:
-                stats["dead"] += 1
-                await asyncio.sleep(600 * random.uniform(0.8, 1.3))
-                fails = 0
-            else:
-                await asyncio.sleep(min(RETRY_CAP, (2 ** min(fails, 8)) * random.uniform(1.5, 3.0)))
-        finally:
-            for t in (beat, ping, watch):
-                if t:
-                    t.cancel()
-            if connected:
-                stats["active"] = max(0, stats["active"] - 1)
-            if ws is not None:
-                try:
-                    await ws.close()
-                except Exception:
-                    pass
+@dp.callback_query(F.data.startswith("cnt_"))
+async def cb_cnt(c: CallbackQuery):
+    ramp.cfg["count"] = int(c.data.split("_")[1])
+    ramp.cfg.pop("_await", None)
+    ramp.save()
+    await c.message.edit_text(f"Ботов: {ramp.cfg['count']}", reply_markup=kb_main())
+    await c.answer()
 
 
-async def monitor(stop, t0):
-    while not stop.is_set():
-        await asyncio.sleep(MONITOR_SEC)
-        total = STATE["count"] if isinstance(STATE["count"], int) else 0
-        real = max(0, total - stats["active"])
-        log(f"[{time.time() - t0:5.0f}с] активно {stats['active']} | watch {stats['watched']}"
-            f" | сбоев {stats['fail']} | в счётчике {STATE['count']} | реальных ~{real}")
-        verdict()
+@dp.callback_query(F.data == "set_ramp")
+async def cb_ramp(c: CallbackQuery):
+    await ask(c, "ramp", "За сколько минут выпустить всех? Пришли число минут (например 10).")
 
 
-async def counter(stop):
-    while not stop.is_set():
-        await asyncio.sleep(COUNT_SEC)
-        c = await asyncio.to_thread(get_count, STATE["livestream_id"])
-        if c is None:
-            continue
-        if STATE["count"] is not None and c > STATE["count"]:
-            STATE["flat_since"] = time.time()
-            real = max(0, c - stats["active"])
-            log(f"    счётчик вырос: {STATE['count']} -> {c} (реальных ~{real})")
-        STATE["count"] = c
+@dp.callback_query(F.data == "set_duration")
+async def cb_duration(c: CallbackQuery):
+    await ask(c, "duration", "Сколько минут работать? Пришли число (например 180).")
 
 
-async def supervisor(slug, stop):
-    while not stop.is_set():
-        try:
-            await asyncio.sleep(240)
-            cid, lid, vid, _ = await asyncio.to_thread(fetch_channel, slug)
-            STATE["channel_id"] = cid
-            if lid:
-                STATE["livestream_id"] = lid
-            if vid:
-                STATE["vod_id"] = vid
-        except Exception:
-            pass
-```
+@dp.message(F.text)
+async def on_text(m: Message):
+    if not guard(m):
+        return
+    key = ramp.cfg.get("_await")
+    if not key:
+        await m.answer("Меню:", reply_markup=kb_main())
+        return
+    val = m.text.strip()
+    if key == "channel":
+        ramp.cfg["channel"] = val.lower().lstrip("@/").split("/")[-1]
+    elif key in ("ramp", "duration"):
+        if not val.isdigit():
+            await m.answer("Нужно число минут.")
+            return
+        ramp.cfg[key] = int(val) * 60
+    else:
+        await m.answer("Не понял.")
+        return
+    ramp.cfg.pop("_await", None)
+    ramp.save()
+    await m.answer("Сохранено.", reply_markup=kb_main())
+
+
+async def status_loop():
+    while True:
+        await asyncio.sleep(25)
+        if ramp.running and ramp.status_msg:
+            try:
+                await ramp.status_msg.edit_text(ramp.report(), reply_markup=kb_main())
+            except Exception:
+                pass
+
+
+async def main():
+    if not TOKEN:
+        print("Задай BOT_TOKEN")
+        return
+    load_proxies()
+    bot = Bot(TOKEN)
+    asyncio.create_task(status_loop())
+    log("бот поднят")
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
