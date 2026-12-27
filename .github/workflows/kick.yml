@@ -1,0 +1,46 @@
+name: Kick ramp
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "канал (slug)"
+        default: "t2xone"
+        required: true
+      count:
+        description: "ботов"
+        default: "25"
+        required: true
+      ramp:
+        description: "разгон, минут"
+        default: "10"
+        required: true
+      duration:
+        description: "длительность, минут (макс 340)"
+        default: "180"
+        required: true
+
+concurrency:
+  group: kick
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python main.py
+        env:
+          AUTOSTART: "1"
+          KICK_CHANNEL: ${{ inputs.channel }}
+          KICK_COUNT: ${{ inputs.count }}
+          KICK_RAMP: ${{ inputs.ramp }}
+          KICK_DURATION: ${{ inputs.duration }}
