@@ -2,8 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 kick_tg.py — Телеграм-бот для накрутки зрителей Kick.
-Запуск: BOT_TOKEN=... python kick_tg.py
-Опционально: OWNER_ID=123456 (иначе пользуется кто угодно).
+Вставь TOKEN и OWNER ниже. Запуск: python main.py
 """
 
 import asyncio
@@ -25,17 +24,19 @@ try:
     from aiogram.types import (CallbackQuery, InlineKeyboardButton,
                                InlineKeyboardMarkup, Message)
 except ImportError:
-    print("pip install aiogram websockets")
+    print("pip install aiogram websockets python-socks")
     sys.exit(1)
 
-TOKEN = os.getenv("BOT_TOKEN", "")
-OWNER = os.getenv("OWNER_ID", "")
+# ==================== ВСТАВЬ СЮДА ====================
+TOKEN = "8658142852:AAEs8eleODNngk8lgpU4sv96Mh1OGniw18U"
+OWNER = "5801537556"          # твой id от @userinfobot
+# =====================================================
+
 CFG_FILE = "cfg.json"
 PROXY_FILE = "proxies.txt"
 
 TOKEN_URL = "https://websockets.kick.com/viewer/v1/token"
 VIEWER_WS = "wss://websockets.kick.com/viewer/v1/connect?token="
-SETTINGS_URL = "https://kick.com/api/internal/settings/global"
 CLIENT_TOKEN = "e1393935a959b4020a4491574f6490129f678acdaa92760471263db43487f823"
 
 HANDSHAKE_SEC = 15
@@ -43,7 +44,6 @@ PING_SEC = 30
 CHURN = (900, 1500)
 CONCURRENCY = 4
 CONNECT_GAP = (0.4, 1.2)
-ACK_WAIT = 7
 PROXY_MAXFAIL = 3
 SSL_CTX = ssl.create_default_context()
 
@@ -246,6 +246,11 @@ class Ramp:
     def __init__(self):
         self.cfg = {"channel": "t2xone", "count": 25, "ramp": 600, "duration": 3600}
         self.load()
+        for k, e in (("channel", "KICK_CHANNEL"), ("count", "KICK_COUNT"),
+                     ("ramp", "KICK_RAMP"), ("duration", "KICK_DURATION")):
+            v = os.getenv(e)
+            if v:
+                self.cfg[k] = v.lower() if k == "channel" else int(v)
         self.running = False
         self.stop_ev = None
         self.tasks = []
@@ -255,6 +260,7 @@ class Ramp:
         self.started_at = 0
         self.last_error = ""
         self.log_lines = []
+        self.reset()
 
     def load(self):
         if os.path.exists(CFG_FILE):
@@ -414,8 +420,7 @@ class Ramp:
         stop = self.stop_ev
 
         n = int(self.cfg["count"])
-        ramp = int(self.cfg["ramp"])
-        interval = ramp / max(1, n)
+        interval = int(self.cfg["ramp"]) / max(1, n)
         global _sem
         _sem = asyncio.Semaphore(CONCURRENCY)
 
@@ -463,18 +468,14 @@ class Ramp:
     def report(self):
         total = self.state.get("count")
         active = self.stats["active"]
-        if total is None:
-            total_s = "?"
-            real = "?"
-        else:
-            total_s = str(total)
-            real = str(max(0, total - active))
+        total_s = "?" if total is None else str(total)
+        real = "?" if total is None else str(max(0, total - active))
         lines = [
             f"<b>{self.cfg['channel']}</b>",
             f"смотрят: <b>{total_s}</b>",
             f"из них людей ≈ <b>{real}</b>",
             f"ботов держится: <b>{active}</b>",
-            f"watch отправлено: {self.stats['watched']} | сбоев {self.stats['fail']}",
+            f"watch: {self.stats['watched']} | сбоев {self.stats['fail']}",
         ]
         if self.running:
             lines.append(f"работаю: {int(time.time() - self.started_at)} с")
@@ -543,17 +544,15 @@ async def cb_menu(c: CallbackQuery):
 async def cb_start(c: CallbackQuery):
     await c.answer("Запускаю...")
     err = await ramp.start()
-    text = err if err else "Поехали."
     ramp.status_msg = await c.message.edit_text(
-        f"{text}\n\n{ramp.report()}", reply_markup=kb_main())
+        (err if err else "Поехали.") + "\n\n" + ramp.report(), reply_markup=kb_main())
 
 
 @dp.callback_query(F.data == "stop")
 async def cb_stop(c: CallbackQuery):
     await c.answer("Останавливаю...")
     await ramp.stop()
-    await c.message.edit_text(
-        "Остановлено.\n\n" + ramp.report(), reply_markup=kb_main())
+    await c.message.edit_text("Остановлено.\n\n" + ramp.report(), reply_markup=kb_main())
 
 
 @dp.callback_query(F.data == "status")
@@ -566,7 +565,7 @@ async def cb_status(c: CallbackQuery):
 async def cb_proxies(c: CallbackQuery):
     txt = (f"Прокси: <b>{len(PROXIES)}</b>\n"
            f"живых: {sum(1 for p in PROXIES if PROXY_FAILS.get(p, 0) < PROXY_MAXFAIL)}\n\n"
-           "Кинь файл .txt с прокси по одному в строке — подхвачу сразу.\n"
+           "Кинь .txt по одному в строке — подхвачу сразу.\n"
            "Формат: <code>http://user:pass@host:port</code> или <code>host:port</code>")
     await c.message.edit_text(txt, reply_markup=kb_back())
     await c.answer()
@@ -576,17 +575,14 @@ async def cb_proxies(c: CallbackQuery):
 async def on_file(m: Message):
     if not guard(m):
         return
-    name = (m.document.file_name or "").lower()
-    if not name.endswith((".txt", ".list")):
+    if not (m.document.file_name or "").lower().endswith((".txt", ".list")):
         await m.answer("Нужен .txt")
         return
     f = await m.bot.download(m.document)
-    data = f.read().decode("utf-8", "ignore")
     with open(PROXY_FILE, "w", encoding="utf-8") as out:
-        out.write(data)
+        out.write(f.read().decode("utf-8", "ignore"))
     load_proxies()
-    await m.answer(f"Принял {len(PROXIES)} прокси. Режим: {PROXY_MODE}",
-                   reply_markup=kb_main())
+    await m.answer(f"Принял {len(PROXIES)} прокси. Режим: {PROXY_MODE}", reply_markup=kb_main())
 
 
 @dp.callback_query(F.data == "diag")
@@ -619,7 +615,7 @@ async def cb_diag(c: CallbackQuery):
     await ws.send(ramp.handshake())
     await asyncio.sleep(0.6)
     await ws.send(ramp.watch_event())
-    out.append("сокет: открыт, watch отправлен")
+    out.append("сокет открыт, watch отправлен")
     await asyncio.sleep(20)
     after = await asyncio.to_thread(get_count, lid)
     out.append(f"счётчик: {cnt} -> {after}")
@@ -645,7 +641,7 @@ async def cb_count(c: CallbackQuery):
         [InlineKeyboardButton(text=str(v), callback_data=f"cnt_{v}") for v in (10, 25, 50)],
         [InlineKeyboardButton(text="100", callback_data="cnt_100"),
          InlineKeyboardButton(text="◀️ Назад", callback_data="menu")]])
-    await ask(c, "count", "Сколько ботов? С одного IP выше 60 смысла мало.", kb)
+    await ask(c, "count", "Сколько ботов? С выше 60 с одного IP смысла мало.", kb)
 
 
 @dp.callback_query(F.data.startswith("cnt_"))
@@ -659,12 +655,12 @@ async def cb_cnt(c: CallbackQuery):
 
 @dp.callback_query(F.data == "set_ramp")
 async def cb_ramp(c: CallbackQuery):
-    await ask(c, "ramp", "За сколько минут выпустить всех? Пришли число минут (например 10).")
+    await ask(c, "ramp", "За сколько минут выпустить всех? Пришли число минут.")
 
 
 @dp.callback_query(F.data == "set_duration")
 async def cb_duration(c: CallbackQuery):
-    await ask(c, "duration", "Сколько минут работать? Пришли число (например 180).")
+    await ask(c, "duration", "Сколько минут работать? Пришли число.")
 
 
 @dp.message(F.text)
@@ -702,12 +698,19 @@ async def status_loop():
 
 
 async def main():
-    if not TOKEN:
-        print("Задай BOT_TOKEN")
+    if "ВСТАВЬ" in TOKEN:
+        print("Впиши TOKEN и OWNER в код")
         return
     load_proxies()
     bot = Bot(TOKEN)
     asyncio.create_task(status_loop())
+    if os.getenv("AUTOSTART") == "1" and OWNER:
+        async def auto():
+            await asyncio.sleep(4)
+            err = await ramp.start()
+            await bot.send_message(int(OWNER), err or "Автостарт.\n\n" + ramp.report(),
+                                   reply_markup=kb_main())
+        asyncio.create_task(auto())
     log("бот поднят")
     await dp.start_polling(bot)
 
