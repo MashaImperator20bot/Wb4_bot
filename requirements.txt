@@ -1,4 +1,3 @@
 aiogram
-aiosqlite
-curl_cffi
-apscheduler
+websockets
+python-socks[asyncio]
