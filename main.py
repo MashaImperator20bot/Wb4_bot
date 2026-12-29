@@ -36,9 +36,6 @@ OWNER = "5801537556"
 
 CFG_FILE = "cfg.json"
 PROXY_FILE = "proxies.txt"
-PASSWORD = "7024"
-TRIES = 3
-LOCK_MIN = 10
 TZ = ZoneInfo("Europe/Moscow")
 REMIND_AT = (21, 0)
 
@@ -72,7 +69,6 @@ PROFILES = [
      None, '"iOS"', "?1"),
 ]
 
-AUTH = {}
 PROXY_MODE = "none"
 PROXIES = []
 PROXY_FAILS = {}
@@ -106,7 +102,7 @@ def _h(prof, extra=None):
 
 def _has_socks():
     try:
-        import python_socks  # noqa: F401
+        import python_socks
         return True
     except ImportError:
         return False
@@ -356,7 +352,7 @@ class Ramp:
         if self.stats["active"] >= 5 and time.time() - self.state["flat_since"] > 180:
             if not PROXIES:
                 return "всё идёт, но цифра стоит — режут по IP, нужны прокси"
-            return "всё идёт, цифра стоит — прокси, похоже, в чёрных списках"
+            return "всё идёт, но цифра стоит — прокси, похоже, в чёрных списках"
         return ""
 
     async def _beater(self, ws, stop):
@@ -564,21 +560,6 @@ ramp = Ramp()
 dp = Dispatcher()
 
 
-def authed(chat_id) -> bool:
-    a = AUTH.get(chat_id)
-    return bool(a and a.get("ok"))
-
-
-def kb_pad():
-    rows = []
-    for chunk in ("123", "456", "789"):
-        rows.append([InlineKeyboardButton(text=c, callback_data=f"pw_{c}") for c in chunk])
-    rows.append([InlineKeyboardButton(text="0", callback_data="pw_0"),
-                 InlineKeyboardButton(text="⌫", callback_data="pw_del"),
-                 InlineKeyboardButton(text="✓", callback_data="pw_ok")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
 def kb_main():
     r = "⏹ Стоп" if ramp.running else "▶️ Запустить"
     d = "stop" if ramp.running else "start"
@@ -607,59 +588,13 @@ def owner_ok(m) -> bool:
 @dp.message(Command("start"))
 async def cmd_start(m: Message):
     if not owner_ok(m):
-        await m.answer(f"Доступ закрыт. Твой id: <code>{m.chat.id}</code>")
-        return
-    if not authed(m.chat.id):
-        AUTH[m.chat.id] = {"ok": False, "tries": 0, "buf": "", "lock": 0}
-        await m.answer("Пароль. Введи кнопками:", reply_markup=kb_pad())
+        await m.answer("Доступ закрыт.")
         return
     await m.answer("Меню:", reply_markup=kb_main())
 
 
-@dp.callback_query(F.data.startswith("pw_"))
-async def cb_pw(c: CallbackQuery):
-    a = AUTH.setdefault(c.chat.id, {"ok": False, "tries": 0, "buf": "", "lock": 0})
-    if time.time() < a.get("lock", 0):
-        left = int((a["lock"] - time.time()) / 60) + 1
-        await c.answer(f"Заблокировано на {left} мин", show_alert=True)
-        return
-    act = c.data[3:]
-    if act == "del":
-        a["buf"] = a["buf"][:-1]
-    elif act != "ok":
-        a["buf"] = (a["buf"] + act)[:4]
-
-    if a["buf"] == PASSWORD:
-        a["ok"] = True
-        a["tries"] = 0
-        await c.message.edit_text("Верно. Меню:", reply_markup=kb_main())
-        await c.answer()
-        return
-
-    if len(a["buf"]) >= 4:
-        a["tries"] = a.get("tries", 0) + 1
-        a["buf"] = ""
-        if a["tries"] >= TRIES:
-            a["lock"] = time.time() + LOCK_MIN * 60
-            a["tries"] = 0
-            await c.message.edit_text(f"Неверно {TRIES} раза. Пауза {LOCK_MIN} мин.",
-                                      reply_markup=kb_pad())
-            await c.answer()
-            return
-        await c.message.edit_text(f"Неверно. Осталось {TRIES - a['tries']}:",
-                                  reply_markup=kb_pad())
-        await c.answer()
-        return
-
-    await c.message.edit_text(f"Ввод: <code>{a['buf'] or '·'}</code>", reply_markup=kb_pad())
-    await c.answer()
-
-
 @dp.callback_query(F.data == "menu")
 async def cb_menu(c: CallbackQuery):
-    if not authed(c.chat.id):
-        await cmd_start(c.message)
-        return
     await c.message.edit_text(
         f"канал: <code>{ramp.cfg['channel']}</code> | ботов: {ramp.cfg['count']}",
         reply_markup=kb_main())
@@ -668,8 +603,6 @@ async def cb_menu(c: CallbackQuery):
 
 @dp.callback_query(F.data == "start")
 async def cb_start(c: CallbackQuery):
-    if not authed(c.chat.id):
-        return
     await c.answer("Запускаю...")
     err = await ramp.start()
     ramp.status_msg = await c.message.edit_text(
@@ -678,8 +611,6 @@ async def cb_start(c: CallbackQuery):
 
 @dp.callback_query(F.data == "stop")
 async def cb_stop(c: CallbackQuery):
-    if not authed(c.chat.id):
-        return
     await c.answer("Останавливаю...")
     await ramp.stop(manual=True)
     await c.message.edit_text("Остановлено.\n\n" + ramp.summary(), reply_markup=kb_main())
@@ -687,16 +618,12 @@ async def cb_stop(c: CallbackQuery):
 
 @dp.callback_query(F.data == "status")
 async def cb_status(c: CallbackQuery):
-    if not authed(c.chat.id):
-        return
     await c.message.edit_text(ramp.report(), reply_markup=kb_main())
     await c.answer()
 
 
 @dp.callback_query(F.data == "chart")
 async def cb_chart(c: CallbackQuery):
-    if not authed(c.chat.id):
-        return
     if not ramp.samples:
         await c.answer("Пока нечего рисовать", show_alert=True)
         return
@@ -710,8 +637,6 @@ async def cb_chart(c: CallbackQuery):
 
 @dp.callback_query(F.data == "proxies")
 async def cb_proxies(c: CallbackQuery):
-    if not authed(c.chat.id):
-        return
     txt = (f"Прокси: <b>{len(PROXIES)}</b>\n"
            f"живых: {sum(1 for p in PROXIES if PROXY_FAILS.get(p, 0) < PROXY_MAXFAIL)}\n\n"
            "Кинь .txt по одному в строке — подхвачу сразу.\n"
@@ -722,8 +647,6 @@ async def cb_proxies(c: CallbackQuery):
 
 @dp.message(F.document)
 async def on_file(m: Message):
-    if not authed(m.chat.id):
-        return
     if not (m.document.file_name or "").lower().endswith((".txt", ".list")):
         await m.answer("Нужен .txt")
         return
@@ -736,8 +659,6 @@ async def on_file(m: Message):
 
 @dp.callback_query(F.data == "diag")
 async def cb_diag(c: CallbackQuery):
-    if not authed(c.chat.id):
-        return
     await c.answer("Проверяю...")
     slug = ramp.cfg["channel"]
     try:
@@ -776,8 +697,6 @@ async def cb_diag(c: CallbackQuery):
 
 
 async def ask(c: CallbackQuery, key: str, hint: str, kb=None):
-    if not authed(c.chat.id):
-        return
     ramp.cfg["_await"] = key
     await c.message.edit_text(hint, reply_markup=kb or kb_back())
     await c.answer()
@@ -799,8 +718,6 @@ async def cb_count(c: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("cnt_"))
 async def cb_cnt(c: CallbackQuery):
-    if not authed(c.chat.id):
-        return
     ramp.cfg["count"] = int(c.data.split("_")[1])
     ramp.cfg.pop("_await", None)
     ramp.save()
@@ -820,8 +737,6 @@ async def cb_duration(c: CallbackQuery):
 
 @dp.message(F.text)
 async def on_text(m: Message):
-    if not authed(m.chat.id):
-        return
     key = ramp.cfg.get("_await")
     if not key:
         await m.answer("Меню:", reply_markup=kb_main())
