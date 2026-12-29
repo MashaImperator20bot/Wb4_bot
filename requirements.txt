@@ -1,3 +1,4 @@
 aiogram
 websockets
 python-socks[asyncio]
+matplotlib
