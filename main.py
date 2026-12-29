@@ -16,24 +16,31 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 try:
     import websockets
     from aiogram import Bot, Dispatcher, F
     from aiogram.filters import Command
-    from aiogram.types import (CallbackQuery, InlineKeyboardButton,
-                               InlineKeyboardMarkup, Message)
+    from aiogram.types import (BufferedInputFile, CallbackQuery,
+                               InlineKeyboardButton, InlineKeyboardMarkup, Message)
 except ImportError:
-    print("pip install aiogram websockets python-socks")
+    print("pip install aiogram websockets python-socks matplotlib")
     sys.exit(1)
 
 # ==================== ВСТАВЬ СЮДА ====================
-TOKEN = "8658142852:AAEs8eleODNngk8lgpU4sv96Mh1OGniw18U"
-OWNER = "5801537556"          # твой id от @userinfobot
+TOKEN = "1234567890:AAAA_твой_токен"
+OWNER = "123456789"
 # =====================================================
 
 CFG_FILE = "cfg.json"
 PROXY_FILE = "proxies.txt"
+PASSWORD = "7024"
+TRIES = 3
+LOCK_MIN = 10
+TZ = ZoneInfo("Europe/Moscow")
+REMIND_AT = (21, 0)
 
 TOKEN_URL = "https://websockets.kick.com/viewer/v1/token"
 VIEWER_WS = "wss://websockets.kick.com/viewer/v1/connect?token="
@@ -45,6 +52,9 @@ CHURN = (900, 1500)
 CONCURRENCY = 4
 CONNECT_GAP = (0.4, 1.2)
 PROXY_MAXFAIL = 3
+LIVE_CHECK = 300
+OFFLINE_LIMIT = 2
+HARD_CAP = 340 * 60
 SSL_CTX = ssl.create_default_context()
 
 PROFILES = [
@@ -61,6 +71,12 @@ PROFILES = [
     ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
      None, '"iOS"', "?1"),
 ]
+
+AUTH = {}
+PROXY_MODE = "none"
+PROXIES = []
+PROXY_FAILS = {}
+bot_ref = {"bot": None}
 
 
 def log(*a):
@@ -94,11 +110,6 @@ def _has_socks():
         return True
     except ImportError:
         return False
-
-
-PROXY_MODE = "none"
-PROXIES = []
-PROXY_FAILS = {}
 
 
 def load_proxies():
@@ -242,9 +253,35 @@ async def _connect(url, prof, proxy=None):
     raise RuntimeError("connect failed")
 
 
+def make_chart(samples, t0):
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from io import BytesIO
+        xs = [(t - t0) / 60 for t, _ in samples]
+        ys = [c for _, c in samples]
+        fig, ax = plt.subplots(figsize=(7, 3.2), dpi=130)
+        ax.plot(xs, ys, color="#53fc18", linewidth=2)
+        ax.fill_between(xs, ys, color="#53fc18", alpha=0.15)
+        ax.set_xlabel("минуты")
+        ax.set_ylabel("зрителей")
+        ax.set_title("онлайн за сессию")
+        ax.grid(alpha=0.25)
+        fig.tight_layout()
+        buf = BytesIO()
+        fig.savefig(buf, format="png")
+        plt.close(fig)
+        buf.seek(0)
+        return buf.read()
+    except Exception as e:
+        log("график:", e)
+        return None
+
+
 class Ramp:
     def __init__(self):
-        self.cfg = {"channel": "t2xone", "count": 25, "ramp": 600, "duration": 3600}
+        self.cfg = {"channel": "t2xone", "count": 25, "ramp": 480, "duration": 0}
         self.load()
         for k, e in (("channel", "KICK_CHANNEL"), ("count", "KICK_COUNT"),
                      ("ramp", "KICK_RAMP"), ("duration", "KICK_DURATION")):
@@ -252,6 +289,7 @@ class Ramp:
             if v:
                 self.cfg[k] = v.lower() if k == "channel" else int(v)
         self.running = False
+        self.manual_stop = False
         self.stop_ev = None
         self.tasks = []
         self.stats = {}
@@ -260,6 +298,10 @@ class Ramp:
         self.started_at = 0
         self.last_error = ""
         self.log_lines = []
+        self.samples = []
+        self.max_count = 0
+        self.max_at = []
+        self.reason = ""
         self.reset()
 
     def load(self):
@@ -273,7 +315,7 @@ class Ramp:
     def save(self):
         try:
             with open(CFG_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.cfg, f)
+                json.dump({k: v for k, v in self.cfg.items() if not k.startswith("_")}, f)
         except Exception:
             pass
 
@@ -283,6 +325,10 @@ class Ramp:
         self.state = {"channel_id": None, "livestream_id": None, "vod_id": None,
                       "count": None, "flat_since": time.time()}
         self.log_lines = []
+        self.samples = []
+        self.max_count = 0
+        self.max_at = []
+        self.reason = ""
 
     def note(self, s):
         self.log_lines.append(f"{time.strftime('%H:%M:%S')} {s}")
@@ -398,8 +444,16 @@ class Ramp:
             if self.state["count"] is not None and c > self.state["count"]:
                 self.state["flat_since"] = time.time()
             self.state["count"] = c
+            self.samples.append((time.time(), c))
+            if c > self.max_count:
+                self.max_count = c
+                self.max_at = [datetime.now(TZ).strftime("%H:%M")]
+            elif c == self.max_count and self.max_count > 0:
+                t = datetime.now(TZ).strftime("%H:%M")
+                if not self.max_at or self.max_at[-1] != t:
+                    self.max_at.append(t)
 
-    async def start(self):
+    async def start(self, auto=False):
         if self.running:
             return "Уже запущено."
         slug = self.cfg["channel"]
@@ -408,13 +462,14 @@ class Ramp:
         except Exception as e:
             return f"Не открыл канал: {e}"
         if not lid:
-            return "Канал офлайн. Начни эфир и запусти снова."
+            return "Канал офлайн."
         if not vid:
-            return "Эфир есть, но vod_id не пришёл — учёт не пойдёт. Попробуй позже."
+            return "Нет vod_id — учёт не пойдёт."
 
         self.reset()
         self.state.update(channel_id=cid, livestream_id=lid, vod_id=vid, count=cnt)
         self.running = True
+        self.manual_stop = False
         self.started_at = time.time()
         self.stop_ev = asyncio.Event()
         stop = self.stop_ev
@@ -437,25 +492,28 @@ class Ramp:
         return ""
 
     async def _watchdog(self, slug, stop):
-        end = time.time() + int(self.cfg["duration"])
+        cap = int(self.cfg["duration"]) or HARD_CAP
+        end = time.time() + cap
         while not stop.is_set():
             await asyncio.sleep(60)
             try:
                 _, lid, vid, _ = await asyncio.to_thread(fetch_channel, slug)
                 if vid:
                     self.state["vod_id"] = vid
-                if not lid:
-                    self.note("эфир пропал")
             except Exception:
                 pass
             if time.time() > end:
-                self.note("время вышло, останавливаюсь")
+                self.reason = "вышло время"
                 await self.stop()
+                asyncio.create_task(end_report())
                 return
 
-    async def stop(self):
+    async def stop(self, manual=False):
         if not self.running:
             return "Не запущено."
+        if manual:
+            self.manual_stop = True
+            self.reason = "остановлено вручную"
         self.running = False
         if self.stop_ev:
             self.stop_ev.set()
@@ -464,6 +522,18 @@ class Ramp:
         await asyncio.gather(*self.tasks, return_exceptions=True)
         self.tasks = []
         return ""
+
+    def summary(self):
+        if not self.samples:
+            return "сессия без данных"
+        dur = int(self.samples[-1][0] - self.samples[0][0])
+        avg = sum(c for _, c in self.samples) / len(self.samples)
+        mins = ", ".join(self.max_at[:6]) or "—"
+        return (f"длительность: {dur // 60} мин\n"
+                f"средний онлайн: {avg:.1f}\n"
+                f"максимум: {self.max_count}\n"
+                f"минуты максимума: {mins}\n"
+                f"причина остановки: {self.reason or '—'}")
 
     def report(self):
         total = self.state.get("count")
@@ -494,18 +564,34 @@ ramp = Ramp()
 dp = Dispatcher()
 
 
+def authed(chat_id) -> bool:
+    a = AUTH.get(chat_id)
+    return bool(a and a.get("ok"))
+
+
+def kb_pad():
+    rows = []
+    for chunk in ("123", "456", "789"):
+        rows.append([InlineKeyboardButton(text=c, callback_data=f"pw_{c}") for c in chunk])
+    rows.append([InlineKeyboardButton(text="0", callback_data="pw_0"),
+                 InlineKeyboardButton(text="⌫", callback_data="pw_del"),
+                 InlineKeyboardButton(text="✓", callback_data="pw_ok")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def kb_main():
     r = "⏹ Стоп" if ramp.running else "▶️ Запустить"
     d = "stop" if ramp.running else "start"
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=r, callback_data=d),
          InlineKeyboardButton(text="📊 Статус", callback_data="status")],
+        [InlineKeyboardButton(text="📈 График", callback_data="chart"),
+         InlineKeyboardButton(text="📡 Прокси", callback_data="proxies")],
         [InlineKeyboardButton(text="⚙️ Канал", callback_data="set_channel"),
          InlineKeyboardButton(text="👥 Ботов", callback_data="set_count")],
         [InlineKeyboardButton(text="⏱ Разгон", callback_data="set_ramp"),
-         InlineKeyboardButton(text="⌛ Длительность", callback_data="set_duration")],
-        [InlineKeyboardButton(text="🔍 Диагностика", callback_data="diag"),
-         InlineKeyboardButton(text="📡 Прокси", callback_data="proxies")],
+         InlineKeyboardButton(text="⌛ Лимит", callback_data="set_duration")],
+        [InlineKeyboardButton(text="🔍 Диагностика", callback_data="diag")],
     ])
 
 
@@ -514,26 +600,66 @@ def kb_back():
         [InlineKeyboardButton(text="◀️ Назад", callback_data="menu")]])
 
 
-def guard(m: Message) -> bool:
+def owner_ok(m) -> bool:
     return not OWNER or str(m.chat.id) == str(OWNER)
 
 
 @dp.message(Command("start"))
 async def cmd_start(m: Message):
-    if not guard(m):
+    if not owner_ok(m):
         await m.answer(f"Доступ закрыт. Твой id: <code>{m.chat.id}</code>")
         return
-    load_proxies()
-    await m.answer(
-        f"<b>Накрутка Kick</b>\n\nканал: <code>{ramp.cfg['channel']}</code>\n"
-        f"ботов: {ramp.cfg['count']} | разгон: {ramp.cfg['ramp'] // 60} мин | "
-        f"длительность: {ramp.cfg['duration'] // 60} мин\n"
-        f"прокси: {len(PROXIES) if PROXIES else 'нет'}",
-        reply_markup=kb_main())
+    if not authed(m.chat.id):
+        AUTH[m.chat.id] = {"ok": False, "tries": 0, "buf": "", "lock": 0}
+        await m.answer("Пароль. Введи кнопками:", reply_markup=kb_pad())
+        return
+    await m.answer("Меню:", reply_markup=kb_main())
+
+
+@dp.callback_query(F.data.startswith("pw_"))
+async def cb_pw(c: CallbackQuery):
+    a = AUTH.setdefault(c.chat.id, {"ok": False, "tries": 0, "buf": "", "lock": 0})
+    if time.time() < a.get("lock", 0):
+        left = int((a["lock"] - time.time()) / 60) + 1
+        await c.answer(f"Заблокировано на {left} мин", show_alert=True)
+        return
+    act = c.data[3:]
+    if act == "del":
+        a["buf"] = a["buf"][:-1]
+    elif act != "ok":
+        a["buf"] = (a["buf"] + act)[:4]
+
+    if a["buf"] == PASSWORD:
+        a["ok"] = True
+        a["tries"] = 0
+        await c.message.edit_text("Верно. Меню:", reply_markup=kb_main())
+        await c.answer()
+        return
+
+    if len(a["buf"]) >= 4:
+        a["tries"] = a.get("tries", 0) + 1
+        a["buf"] = ""
+        if a["tries"] >= TRIES:
+            a["lock"] = time.time() + LOCK_MIN * 60
+            a["tries"] = 0
+            await c.message.edit_text(f"Неверно {TRIES} раза. Пауза {LOCK_MIN} мин.",
+                                      reply_markup=kb_pad())
+            await c.answer()
+            return
+        await c.message.edit_text(f"Неверно. Осталось {TRIES - a['tries']}:",
+                                  reply_markup=kb_pad())
+        await c.answer()
+        return
+
+    await c.message.edit_text(f"Ввод: <code>{a['buf'] or '·'}</code>", reply_markup=kb_pad())
+    await c.answer()
 
 
 @dp.callback_query(F.data == "menu")
 async def cb_menu(c: CallbackQuery):
+    if not authed(c.chat.id):
+        await cmd_start(c.message)
+        return
     await c.message.edit_text(
         f"канал: <code>{ramp.cfg['channel']}</code> | ботов: {ramp.cfg['count']}",
         reply_markup=kb_main())
@@ -542,6 +668,8 @@ async def cb_menu(c: CallbackQuery):
 
 @dp.callback_query(F.data == "start")
 async def cb_start(c: CallbackQuery):
+    if not authed(c.chat.id):
+        return
     await c.answer("Запускаю...")
     err = await ramp.start()
     ramp.status_msg = await c.message.edit_text(
@@ -550,19 +678,40 @@ async def cb_start(c: CallbackQuery):
 
 @dp.callback_query(F.data == "stop")
 async def cb_stop(c: CallbackQuery):
+    if not authed(c.chat.id):
+        return
     await c.answer("Останавливаю...")
-    await ramp.stop()
-    await c.message.edit_text("Остановлено.\n\n" + ramp.report(), reply_markup=kb_main())
+    await ramp.stop(manual=True)
+    await c.message.edit_text("Остановлено.\n\n" + ramp.summary(), reply_markup=kb_main())
 
 
 @dp.callback_query(F.data == "status")
 async def cb_status(c: CallbackQuery):
+    if not authed(c.chat.id):
+        return
     await c.message.edit_text(ramp.report(), reply_markup=kb_main())
     await c.answer()
 
 
+@dp.callback_query(F.data == "chart")
+async def cb_chart(c: CallbackQuery):
+    if not authed(c.chat.id):
+        return
+    if not ramp.samples:
+        await c.answer("Пока нечего рисовать", show_alert=True)
+        return
+    await c.answer("Рисую...")
+    png = await asyncio.to_thread(make_chart, ramp.samples, ramp.samples[0][0])
+    if not png:
+        await c.message.answer("График не собрался: нет matplotlib")
+        return
+    await c.message.answer_photo(BufferedInputFile(png, "chart.png"), caption=ramp.summary())
+
+
 @dp.callback_query(F.data == "proxies")
 async def cb_proxies(c: CallbackQuery):
+    if not authed(c.chat.id):
+        return
     txt = (f"Прокси: <b>{len(PROXIES)}</b>\n"
            f"живых: {sum(1 for p in PROXIES if PROXY_FAILS.get(p, 0) < PROXY_MAXFAIL)}\n\n"
            "Кинь .txt по одному в строке — подхвачу сразу.\n"
@@ -573,7 +722,7 @@ async def cb_proxies(c: CallbackQuery):
 
 @dp.message(F.document)
 async def on_file(m: Message):
-    if not guard(m):
+    if not authed(m.chat.id):
         return
     if not (m.document.file_name or "").lower().endswith((".txt", ".list")):
         await m.answer("Нужен .txt")
@@ -587,6 +736,8 @@ async def on_file(m: Message):
 
 @dp.callback_query(F.data == "diag")
 async def cb_diag(c: CallbackQuery):
+    if not authed(c.chat.id):
+        return
     await c.answer("Проверяю...")
     slug = ramp.cfg["channel"]
     try:
@@ -625,6 +776,8 @@ async def cb_diag(c: CallbackQuery):
 
 
 async def ask(c: CallbackQuery, key: str, hint: str, kb=None):
+    if not authed(c.chat.id):
+        return
     ramp.cfg["_await"] = key
     await c.message.edit_text(hint, reply_markup=kb or kb_back())
     await c.answer()
@@ -641,11 +794,13 @@ async def cb_count(c: CallbackQuery):
         [InlineKeyboardButton(text=str(v), callback_data=f"cnt_{v}") for v in (10, 25, 50)],
         [InlineKeyboardButton(text="100", callback_data="cnt_100"),
          InlineKeyboardButton(text="◀️ Назад", callback_data="menu")]])
-    await ask(c, "count", "Сколько ботов? С выше 60 с одного IP смысла мало.", kb)
+    await ask(c, "count", "Сколько ботов?", kb)
 
 
 @dp.callback_query(F.data.startswith("cnt_"))
 async def cb_cnt(c: CallbackQuery):
+    if not authed(c.chat.id):
+        return
     ramp.cfg["count"] = int(c.data.split("_")[1])
     ramp.cfg.pop("_await", None)
     ramp.save()
@@ -660,12 +815,12 @@ async def cb_ramp(c: CallbackQuery):
 
 @dp.callback_query(F.data == "set_duration")
 async def cb_duration(c: CallbackQuery):
-    await ask(c, "duration", "Сколько минут работать? Пришли число.")
+    await ask(c, "duration", "Лимит работы в минутах. <code>0</code> — до конца эфира.")
 
 
 @dp.message(F.text)
 async def on_text(m: Message):
-    if not guard(m):
+    if not authed(m.chat.id):
         return
     key = ramp.cfg.get("_await")
     if not key:
@@ -687,6 +842,74 @@ async def on_text(m: Message):
     await m.answer("Сохранено.", reply_markup=kb_main())
 
 
+async def end_report():
+    b = bot_ref["bot"]
+    if not b or not OWNER:
+        return
+    try:
+        await b.send_message(int(OWNER), "Сессия завершена.\n\n" + ramp.summary())
+        if ramp.samples:
+            png = await asyncio.to_thread(make_chart, ramp.samples, ramp.samples[0][0])
+            if png:
+                await b.send_photo(int(OWNER), BufferedInputFile(png, "chart.png"))
+    except Exception as e:
+        log("отчёт:", e)
+
+
+async def live_watch():
+    strikes = 0
+    was_live = False
+    while True:
+        await asyncio.sleep(LIVE_CHECK)
+        slug = ramp.cfg["channel"]
+        try:
+            cid, lid, vid, cnt = await asyncio.to_thread(fetch_channel, slug)
+        except Exception:
+            continue
+        if lid:
+            strikes = 0
+            ramp.state.update(channel_id=cid, livestream_id=lid)
+            if vid:
+                ramp.state["vod_id"] = vid
+            if not was_live:
+                was_live = True
+                ramp.manual_stop = False
+            if not ramp.running and not ramp.manual_stop:
+                err = await ramp.start(auto=True)
+                b = bot_ref["bot"]
+                if b and OWNER:
+                    await b.send_message(int(OWNER),
+                                         err or "Эфир пошёл, запускаю.\n\n" + ramp.report())
+        else:
+            was_live = False
+            if ramp.running:
+                strikes += 1
+                ramp.note(f"проверка: офлайн {strikes}/{OFFLINE_LIMIT}")
+                if strikes >= OFFLINE_LIMIT:
+                    strikes = 0
+                    await ramp.stop()
+                    ramp.reason = "эфир закончился"
+                    await end_report()
+
+
+async def reminder():
+    while True:
+        now = datetime.now(TZ)
+        target = now.replace(hour=REMIND_AT[0], minute=REMIND_AT[1], second=0, microsecond=0)
+        if target <= now:
+            target += timedelta(days=1)
+        await asyncio.sleep((target - now).total_seconds())
+        b = bot_ref["bot"]
+        if b and OWNER:
+            try:
+                await b.send_message(
+                    int(OWNER),
+                    f"Напоминание: сегодня стрим в {REMIND_AT[0]}:{REMIND_AT[1]:02d}. "
+                    f"Канал <code>{ramp.cfg['channel']}</code>.")
+            except Exception:
+                pass
+
+
 async def status_loop():
     while True:
         await asyncio.sleep(25)
@@ -699,20 +922,23 @@ async def status_loop():
 
 async def main():
     if "ВСТАВЬ" in TOKEN:
-        print("Впиши TOKEN и OWNER в код")
+        print("Впиши TOKEN и OWNER")
         return
     load_proxies()
-    bot = Bot(TOKEN)
+    b = Bot(TOKEN)
+    bot_ref["bot"] = b
     asyncio.create_task(status_loop())
+    asyncio.create_task(live_watch())
+    asyncio.create_task(reminder())
     if os.getenv("AUTOSTART") == "1" and OWNER:
         async def auto():
             await asyncio.sleep(4)
-            err = await ramp.start()
-            await bot.send_message(int(OWNER), err or "Автостарт.\n\n" + ramp.report(),
-                                   reply_markup=kb_main())
+            err = await ramp.start(auto=True)
+            await b.send_message(int(OWNER), err or "Автостарт.\n\n" + ramp.report(),
+                                 reply_markup=kb_main())
         asyncio.create_task(auto())
     log("бот поднят")
-    await dp.start_polling(bot)
+    await dp.start_polling(b)
 
 
 if __name__ == "__main__":
