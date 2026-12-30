@@ -29,8 +29,8 @@ except ImportError:
     sys.exit(1)
 
 # ==================== ВСТАВЬ СЮДА ====================
-TOKEN = "1234567890:AAAA_твой_токен"
-OWNER = "123456789"
+TOKEN = "8658142852:AAEs8eleODNngk8lgpU4sv96Mh1OGniw18U"
+OWNER = "5801537556"
 # =====================================================
 
 CFG_FILE = "cfg.json"
