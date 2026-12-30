@@ -13,11 +13,11 @@ on:
         required: true
       ramp:
         description: "разгон, минут"
-        default: "10"
+        default: "8"
         required: true
       duration:
-        description: "длительность, минут (макс 340)"
-        default: "180"
+        description: "лимит, минут (0 = до конца эфира)"
+        default: "0"
         required: true
 
 concurrency:
@@ -26,6 +26,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: write
 
 jobs:
   run:
@@ -40,6 +41,7 @@ jobs:
       - run: python main.py
         env:
           AUTOSTART: "1"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           KICK_CHANNEL: ${{ inputs.channel }}
           KICK_COUNT: ${{ inputs.count }}
           KICK_RAMP: ${{ inputs.ramp }}
